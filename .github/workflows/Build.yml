@@ -109,8 +109,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 7
-                  versionName = "2.3"
+                  versionCode = 8
+                  versionName = "2.4"
               }
 
               buildTypes {
@@ -285,17 +285,21 @@ jobs:
               @Volatile
               private var currentRegion: String = "US"
 
-              private val seenIds = HashSet<String>()
+              private val seenByRegion = ConcurrentHashMap<String, HashSet<String>>()
 
               init {
                   if (!cacheDir.exists()) cacheDir.mkdirs()
+              }
+
+              private fun regionSeenSet(reg: String): HashSet<String> {
+                  return seenByRegion.getOrPut(reg) { HashSet() }
               }
 
               @Synchronized
               fun createFreshSession(region: String) {
                   val reg = region.ifBlank { "US" }.uppercase()
                   currentRegion = if (reg == "TTP2") "US" else reg
-                  seenIds.clear()
+                  regionSeenSet(currentRegion).clear()
 
                   val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
                   val u2 = abs(UUID.randomUUID().leastSignificantBits).toString()
@@ -390,6 +394,7 @@ jobs:
                   var nextCursor = cursor
                   var hasMore = false
                   val freshItems = ArrayList<VideoItem>()
+                  val seenSet = regionSeenSet(currentRegion)
 
                   for ((reg, cat) in combos) {
                       val url = buildApiUrl(reg, cat, count, cursor) ?: continue
@@ -418,8 +423,8 @@ jobs:
 
                                   var addedInCombo = 0
                                   for (item in parsed.items) {
-                                      if (!seenIds.contains(item.id)) {
-                                          seenIds.add(item.id)
+                                      if (!seenSet.contains(item.id)) {
+                                          seenSet.add(item.id)
                                           freshItems.add(item)
                                           addedInCombo++
                                       }
