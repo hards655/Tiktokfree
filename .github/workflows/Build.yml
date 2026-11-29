@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 29
-                  versionName = "8.1"
+                  versionCode = 30
+                  versionName = "8.2"
               }
 
               buildTypes {
@@ -1327,8 +1327,8 @@ jobs:
           import androidx.media3.common.PlaybackException
           import androidx.media3.common.PlaybackParameters
           import androidx.media3.common.Player
-          import androidx.media3.common.SeekParameters
           import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.SeekParameters
           import androidx.media3.ui.AspectRatioFrameLayout
           import androidx.media3.ui.PlayerView
           import java.io.File
