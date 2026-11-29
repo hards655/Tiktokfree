@@ -109,8 +109,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 6
-                  versionName = "2.2"
+                  versionCode = 7
+                  versionName = "2.3"
               }
 
               buildTypes {
@@ -188,7 +188,7 @@ jobs:
               val id: String,
               val author: String,
               val title: String,
-              val url: String
+              val urls: List<String>
           )
 
           data class FeedBatchResult(
@@ -460,61 +460,67 @@ jobs:
                   }
 
                   val tmpFile = File(cacheDir, "$safeName.tmp")
-                  return try {
-                      val req = Request.Builder()
-                          .url(item.url)
-                          .header("User-Agent", USER_AGENT)
-                          .header("Referer", "https://www.tiktok.com/")
-                          .header("Origin", "https://www.tiktok.com")
-                          .header("Accept", "*/*")
-                          .build()
+                  val statuses = ArrayList<String>()
 
-                      httpClient.newCall(req).execute().use { resp ->
-                          if (!resp.isSuccessful) {
-                              onLog("Видео ${item.id}: HTTP ${resp.code}")
-                              return null
-                          }
-                          val ctype = (resp.header("Content-Type") ?: "").lowercase()
-                          if (ctype.contains("text/html") || ctype.contains("application/json")) {
-                              onLog("Видео ${item.id}: неверный Content-Type ($ctype)")
-                              return null
-                          }
+                  for ((idx, candidateUrl) in item.urls.withIndex()) {
+                      try {
+                          val req = Request.Builder()
+                              .url(candidateUrl)
+                              .header("User-Agent", USER_AGENT)
+                              .header("Referer", "https://www.tiktok.com/")
+                              .header("Accept", "*/*")
+                              .header("Range", "bytes=0-")
+                              .build()
 
-                          val body = resp.body ?: return null
-                          var total = 0L
-                          FileOutputStream(tmpFile).use { out ->
-                              body.byteStream().use { inp ->
-                                  val buf = ByteArray(65536)
-                                  while (true) {
-                                      val read = inp.read(buf)
-                                      if (read <= 0) break
-                                      total += read
-                                      if (total > MAX_VIDEO_BYTES) {
-                                          onLog("Видео ${item.id}: превышен лимит 15 МБ")
-                                          tmpFile.delete()
-                                          return null
+                          httpClient.newCall(req).execute().use { resp ->
+                              if (!resp.isSuccessful) {
+                                  statuses.add("#${idx + 1}:HTTP ${resp.code}")
+                                  return@use
+                              }
+                              val ctype = (resp.header("Content-Type") ?: "").lowercase()
+                              if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                                  statuses.add("#${idx + 1}:ctype=$ctype")
+                                  return@use
+                              }
+
+                              val body = resp.body ?: return@use
+                              var total = 0L
+                              FileOutputStream(tmpFile).use { out ->
+                                  body.byteStream().use { inp ->
+                                      val buf = ByteArray(65536)
+                                      while (true) {
+                                          val read = inp.read(buf)
+                                          if (read <= 0) break
+                                          total += read
+                                          if (total > MAX_VIDEO_BYTES) {
+                                              statuses.add("#${idx + 1}:too_big")
+                                              tmpFile.delete()
+                                              total = -1L
+                                              break
+                                          }
+                                          out.write(buf, 0, read)
                                       }
-                                      out.write(buf, 0, read)
                                   }
                               }
-                          }
 
-                          if (total < 1024L) {
-                              tmpFile.delete()
-                              onLog("Видео ${item.id}: пустой/короткий файл (${total}B)")
-                              return null
+                              if (total >= 1024L) {
+                                  if (targetFile.exists()) targetFile.delete()
+                                  tmpFile.renameTo(targetFile)
+                                  onLog("Видео ${item.id}: готово (${total / 1024} КБ, зеркало #${idx + 1})")
+                                  return targetFile
+                              } else {
+                                  tmpFile.delete()
+                                  if (total >= 0L) statuses.add("#${idx + 1}:short(${total}B)")
+                              }
                           }
-
-                          if (targetFile.exists()) targetFile.delete()
-                          tmpFile.renameTo(targetFile)
-                          onLog("Видео ${item.id}: готово (${total / 1024} КБ)")
-                          targetFile
+                      } catch (e: Exception) {
+                          tmpFile.delete()
+                          statuses.add("#${idx + 1}:${e.javaClass.simpleName}")
                       }
-                  } catch (e: Exception) {
-                      tmpFile.delete()
-                      onLog("Ошибка загрузки ${item.id}: ${e.javaClass.simpleName}: ${e.message}")
-                      null
                   }
+
+                  onLog("Видео ${item.id}: не скачано [${statuses.joinToString(", ")}]")
+                  return null
               }
 
               private data class ParsedPayload(
@@ -553,21 +559,21 @@ jobs:
                               ?: "guest"
 
                           val videoObj = entry.optJSONObject("video") ?: continue
-                          var videoUrl = extractPlayUrl(videoObj.opt("playAddr") ?: videoObj.opt("play_addr"))
+                          val collected = LinkedHashSet<String>()
 
-                          if (videoUrl.isEmpty()) {
-                              val bitrates = videoObj.optJSONArray("bitrateInfo")
-                              if (bitrates != null) {
-                                  for (b in 0 until bitrates.length()) {
-                                      val br = bitrates.optJSONObject(b) ?: continue
-                                      videoUrl = extractPlayUrl(br.opt("PlayAddr") ?: br.opt("play_addr"))
-                                      if (videoUrl.isNotEmpty()) break
-                                  }
+                          collectUrlsFromNode(videoObj.opt("playAddr") ?: videoObj.opt("play_addr"), collected)
+                          collectUrlsFromNode(videoObj.opt("downloadAddr") ?: videoObj.opt("download_addr"), collected)
+
+                          val bitrates = videoObj.optJSONArray("bitrateInfo")
+                          if (bitrates != null) {
+                              for (b in 0 until bitrates.length()) {
+                                  val br = bitrates.optJSONObject(b) ?: continue
+                                  collectUrlsFromNode(br.opt("PlayAddr") ?: br.opt("play_addr"), collected)
                               }
                           }
 
-                          if (videoUrl.isNotEmpty()) {
-                              out.add(VideoItem(vid, author, desc, videoUrl))
+                          if (collected.isNotEmpty()) {
+                              out.add(VideoItem(vid, author, desc, collected.toList()))
                           }
                       }
                   } catch (_: Exception) {
@@ -576,8 +582,11 @@ jobs:
                   return ParsedPayload(ttStatus, hasMore, nextCursor, out)
               }
 
-              private fun extractPlayUrl(node: Any?): String {
-                  if (node is String && node.startsWith("http")) return node
+              private fun collectUrlsFromNode(node: Any?, out: LinkedHashSet<String>) {
+                  if (node is String && node.startsWith("http")) {
+                      out.add(node)
+                      return
+                  }
                   if (node is JSONObject) {
                       val urls = node.optJSONArray("urlList")
                           ?: node.optJSONArray("url_list")
@@ -585,11 +594,10 @@ jobs:
                       if (urls != null) {
                           for (i in 0 until urls.length()) {
                               val u = urls.optString(i)
-                              if (u.startsWith("http")) return u
+                              if (u.startsWith("http")) out.add(u)
                           }
                       }
                   }
-                  return ""
               }
 
               private fun languageForRegion(region: String): String = when (region) {
