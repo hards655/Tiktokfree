@@ -19,10 +19,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Install Gradle 8.7 and generate wrapper
+        run: |
+          gradle --version || true
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt/gradle
+          export PATH="/opt/gradle/gradle-8.7/bin:$PATH"
+          gradle wrapper --gradle-version 8.7 --distribution-type bin
+          chmod +x gradlew
 
       - name: Generate Native Kotlin Android Project
         run: |
@@ -40,11 +44,6 @@ jobs:
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
-          """)
-
-          write_file("gradlew", """
-          #!/usr/bin/env sh
-          exec gradle "$@"
           """)
 
           write_file("settings.gradle.kts", """
@@ -245,13 +244,12 @@ jobs:
               @Volatile
               private var currentRegion: String = "US"
 
-              private val pool = ArrayList<JSONObject>()
               private val seenIds = HashSet<String>()
-              private var poolOffset = 0
 
               @Synchronized
               fun resetAndWarmup(region: String): JSONObject {
                   currentRegion = region.ifBlank { "US" }.uppercase()
+                  seenIds.clear()
                   val rawNum = abs(UUID.randomUUID().mostSignificantBits).toString() +
                       abs(UUID.randomUUID().leastSignificantBits).toString()
                   webId = rawNum.padEnd(19, '7').take(19)
@@ -296,21 +294,20 @@ jobs:
                   var sessionInfo: JSONObject? = null
 
                   if (forceNewSession || webId.isEmpty() || targetRegion != currentRegion) {
-                      pool.clear()
-                      seenIds.clear()
-                      poolOffset = 0
                       sessionInfo = resetAndWarmup(targetRegion)
                   }
 
                   val categories = listOf("110", "111", "105")
-                  val fetchedItems = ArrayList<JSONObject>()
+                  val uniqueNewItems = ArrayList<JSONObject>()
                   var lastHttp = 0
                   var lastRawLen = 0
                   var lastTtStatus = -1
+                  var hasMoreFromApi = false
+                  var nextCursorFromApi = cursor
                   var lastErr = ""
 
                   for ((attemptIdx, cat) in categories.withIndex()) {
-                      if (attemptIdx > 0) {
+                      if (attemptIdx > 0 && uniqueNewItems.isEmpty()) {
                           sessionInfo = resetAndWarmup(targetRegion)
                       }
                       val cookies = cookieJar.getCookieMap()
@@ -367,10 +364,16 @@ jobs:
                               val bodyText = resp.body?.string() ?: ""
                               lastRawLen = bodyText.length
                               if (bodyText.isNotEmpty()) {
-                                  val parsed = parseItems(bodyText)
-                                  lastTtStatus = parsed.first
-                                  if (parsed.second.isNotEmpty()) {
-                                      fetchedItems.addAll(parsed.second)
+                                  val parsed = parseItems(bodyText, cursor)
+                                  lastTtStatus = parsed.ttStatus
+                                  hasMoreFromApi = parsed.hasMore
+                                  nextCursorFromApi = parsed.nextCursor
+                                  for (it in parsed.items) {
+                                      val id = it.optString("id")
+                                      if (id.isNotEmpty() && !seenIds.contains(id)) {
+                                          seenIds.add(id)
+                                          uniqueNewItems.add(it)
+                                      }
                                   }
                               }
                           }
@@ -378,41 +381,30 @@ jobs:
                           lastErr = e.message ?: "request_error"
                       }
 
-                      if (fetchedItems.isNotEmpty()) break
-                  }
-
-                  for (it in fetchedItems) {
-                      val id = it.optString("id")
-                      if (id.isNotEmpty() && !seenIds.contains(id)) {
-                          seenIds.add(id)
-                          pool.add(it)
-                      }
+                      if (uniqueNewItems.isNotEmpty()) break
                   }
 
                   val outArray = JSONArray()
-                  if (fetchedItems.isNotEmpty()) {
-                      for (it in fetchedItems) outArray.put(it)
-                  } else if (pool.isNotEmpty()) {
-                      val take = minOf(count, pool.size)
-                      for (i in 0 until take) {
-                          val src = pool[(poolOffset + i) % pool.size]
-                          val copy = JSONObject(src.toString())
-                          copy.put("id", "${src.optString("id")}_p${cursor}_$i")
-                          outArray.put(copy)
-                      }
-                      poolOffset = (poolOffset + take) % pool.size
+                  for (it in uniqueNewItems) outArray.put(it)
+
+                  val hasRealMore = uniqueNewItems.isNotEmpty() && (hasMoreFromApi || nextCursorFromApi > cursor)
+                  val computedNextCursor = if (uniqueNewItems.isNotEmpty()) {
+                      if (nextCursorFromApi > cursor) nextCursorFromApi else cursor + uniqueNewItems.size
+                  } else {
+                      cursor
                   }
 
                   val result = JSONObject()
                   result.put("ok", true)
                   result.put("region", targetRegion)
                   result.put("cursor", cursor)
-                  result.put("next_cursor", cursor + maxOf(outArray.length(), count))
+                  result.put("next_cursor", computedNextCursor)
+                  result.put("has_more", hasRealMore)
                   result.put("http_status", lastHttp)
                   result.put("raw_len", lastRawLen)
                   result.put("tt_status", lastTtStatus)
-                  result.put("live_fetched", fetchedItems.size)
-                  result.put("pool_size", pool.size)
+                  result.put("live_fetched", uniqueNewItems.size)
+                  result.put("seen_total", seenIds.size)
                   result.put("err", lastErr)
                   if (sessionInfo != null) {
                       result.put("session", sessionInfo)
@@ -469,17 +461,31 @@ jobs:
                   }
               }
 
-              private fun parseItems(raw: String): Pair<Int, List<JSONObject>> {
+              private data class ParsedFeed(
+                  val ttStatus: Int,
+                  val hasMore: Boolean,
+                  val nextCursor: Int,
+                  val items: List<JSONObject>
+              )
+
+              private fun parseItems(raw: String, currentCursor: Int): ParsedFeed {
                   val list = ArrayList<JSONObject>()
                   var ttStatus = -1
+                  var hasMore = false
+                  var nextCursor = currentCursor
                   try {
                       val root = JSONObject(raw)
                       ttStatus = root.optInt("statusCode", root.optInt("status_code", -1))
-                      val arr = root.optJSONArray("itemList") ?: root.optJSONArray("aweme_list") ?: return Pair(ttStatus, list)
+                      hasMore = root.optBoolean("hasMore", root.optBoolean("has_more", false))
+                      nextCursor = root.optInt("cursor", currentCursor)
+                      val arr = root.optJSONArray("itemList")
+                          ?: root.optJSONArray("aweme_list")
+                          ?: return ParsedFeed(ttStatus, false, currentCursor, list)
 
                       for (i in 0 until arr.length()) {
                           val entry = arr.optJSONObject(i) ?: continue
-                          val id = entry.optString("id", entry.optString("aweme_id", "item_$i"))
+                          val id = entry.optString("id", entry.optString("aweme_id", "")).trim()
+                          if (id.isEmpty()) continue
                           val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(110)
                           val authorObj = entry.optJSONObject("author")
                           val author = authorObj?.optString("uniqueId")
@@ -514,7 +520,7 @@ jobs:
                       }
                   } catch (_: Exception) {
                   }
-                  return Pair(ttStatus, list)
+                  return ParsedFeed(ttStatus, hasMore, nextCursor, list)
               }
 
               private fun extractUrlFromPlayAddr(node: Any?): String {
@@ -826,7 +832,7 @@ jobs:
                     <option value="BR">🇧🇷 BR</option>
                   </select>
                   <span class="tag" id="counterTag">0 / 0</span>
-                  <span class="tag" id="poolTag">pool: 0</span>
+                  <span class="tag" id="moreTag">end</span>
                 </div>
               </div>
               <div class="status" id="status">Инициализация гостевой сессии...</div>
@@ -856,7 +862,7 @@ jobs:
               const regionSelect = document.getElementById('regionSelect');
               const statusEl = document.getElementById('status');
               const counterTag = document.getElementById('counterTag');
-              const poolTag = document.getElementById('poolTag');
+              const moreTag = document.getElementById('moreTag');
               const stage = document.getElementById('stage');
               const player = document.getElementById('player');
               const videoAuthor = document.getElementById('videoAuthor');
@@ -876,6 +882,7 @@ jobs:
               let items = [];
               let idx = 0;
               let cursor = 0;
+              let hasMore = true;
               let isFetching = false;
               let useProxyMode = true;
               let reqSeq = 0;
@@ -895,7 +902,8 @@ jobs:
               }
 
               function updateCounter() {
-                counterTag.textContent = `${items.length ? idx + 1 : 0} / ${items.length}+`;
+                counterTag.textContent = `${items.length ? idx + 1 : 0} / ${items.length}`;
+                moreTag.textContent = hasMore ? 'more' : 'end';
               }
 
               window.__onNativeFeed = function(requestId, rawJson) {
@@ -905,7 +913,7 @@ jobs:
                 try {
                   resolver(JSON.parse(rawJson));
                 } catch (e) {
-                  resolver({ ok: false, err: e.message, items: [] });
+                  resolver({ ok: false, err: e.message, items: [], has_more: false });
                 }
               };
 
@@ -916,13 +924,13 @@ jobs:
                   if (window.AndroidNative && window.AndroidNative.requestFeed) {
                     window.AndroidNative.requestFeed(reqId, region, cursorVal, countVal, forceNewSession);
                   } else {
-                    resolve({ ok: false, err: 'AndroidNative bridge недоступен', items: [] });
+                    resolve({ ok: false, err: 'AndroidNative bridge недоступен', items: [], has_more: false });
                   }
                 });
               }
 
               async function fetchMoreBatch(reset = false, forceNewSession = false) {
-                if (isFetching) return;
+                if (isFetching) return false;
                 const region = regionSelect.value || 'US';
 
                 if (reset) {
@@ -930,49 +938,53 @@ jobs:
                   seenIds.clear();
                   idx = 0;
                   cursor = 0;
+                  hasMore = true;
                   updateCounter();
                 }
 
                 isFetching = true;
                 statusEl.textContent = forceNewSession
                   ? `Прогрев новой сессии (${region})...`
-                  : `Загрузка пачки [${region}] (cursor=${cursor})...`;
+                  : `Запрос новых видео [${region}] (cursor=${cursor})...`;
                 addLog(`Запрос ленты: region=${region}, cursor=${cursor}, newSession=${forceNewSession}`);
 
+                let added = 0;
                 try {
                   const data = await callNativeFeed(region, cursor, 16, forceNewSession);
-                  poolTag.textContent = `pool: ${data.pool_size ?? 0}`;
+                  hasMore = Boolean(data.has_more);
 
                   if (data.session) {
-                    addLog(`Сессия [${data.session.region}]: web_id=${data.session.web_id}, ttwid=${data.session.has_ttwid}, msToken=${data.session.has_msToken}, cookies=${data.session.cookie_count}`);
+                    addLog(`Сессия [${data.session.region}]: web_id=${data.session.web_id}, ttwid=${data.session.has_ttwid}, msToken=${data.session.has_msToken}`);
                   }
-                  addLog(`Ответ API: http=${data.http_status}, raw_len=${data.raw_len}, tt_status=${data.tt_status}, live=${data.live_fetched}${data.err ? ', err=' + data.err : ''}`);
+                  addLog(`API: http=${data.http_status}, raw_len=${data.raw_len}, tt_status=${data.tt_status}, live=${data.live_fetched}, has_more=${hasMore}${data.err ? ', err=' + data.err : ''}`);
 
                   const batch = Array.isArray(data.items) ? data.items : [];
-                  let added = 0;
                   for (const it of batch) {
                     if (!it || !it.url) continue;
-                    const id = String(it.id || it.url);
-                    if (!seenIds.has(id)) {
-                      seenIds.add(id);
-                      items.push({
-                        id,
-                        author: it.author || 'guest',
-                        title: it.title || `Video ${items.length + 1}`,
-                        url: it.url,
-                        proxy_url: it.proxy_url || ''
-                      });
-                      added++;
-                    }
+                    const id = String(it.id).trim();
+                    if (!id || seenIds.has(id)) continue;
+                    seenIds.add(id);
+                    items.push({
+                      id,
+                      author: it.author || 'guest',
+                      title: it.title || `Video ${items.length + 1}`,
+                      url: it.url,
+                      proxy_url: it.proxy_url || ''
+                    });
+                    added++;
                   }
 
-                  cursor = Number.isFinite(data.next_cursor) ? data.next_cursor : cursor + 16;
+                  if (Number.isFinite(data.next_cursor)) {
+                    cursor = data.next_cursor;
+                  }
                   updateCounter();
 
                   if (added > 0 && (reset || player.paused || !player.src)) {
                     await playAt(reset ? 0 : idx, false);
                   } else if (!items.length) {
-                    statusEl.textContent = `Пусто для ${region} — смени регион или нажми ↻`;
+                    statusEl.textContent = `Новых видео нет для ${region} — смени регион или нажми ↻`;
+                  } else if (added === 0 && !hasMore) {
+                    statusEl.textContent = 'Сервер больше не отдал новых видео (has_more=false)';
                   }
                 } catch (err) {
                   statusEl.textContent = `Ошибка: ${err.message}`;
@@ -980,6 +992,7 @@ jobs:
                 } finally {
                   isFetching = false;
                 }
+                return added > 0;
               }
 
               async function playAt(position, doJump = true) {
@@ -989,7 +1002,7 @@ jobs:
                 idx = Math.max(0, Math.min(position, items.length - 1));
                 updateCounter();
 
-                if (items.length - idx <= 3 && !isFetching) {
+                if (hasMore && items.length - idx <= 2 && !isFetching) {
                   fetchMoreBatch(false, false);
                 }
 
@@ -1034,11 +1047,17 @@ jobs:
                 }
                 if (idx + 1 < items.length) {
                   await playAt(idx + 1, doJump);
-                } else {
-                  await fetchMoreBatch(false, false);
-                  if (idx + 1 < items.length) {
+                } else if (hasMore) {
+                  const gotNew = await fetchMoreBatch(false, false);
+                  if (gotNew && idx + 1 < items.length) {
                     await playAt(idx + 1, doJump);
+                  } else if (!gotNew) {
+                    statusEl.textContent = 'Больше новых роликов от сервера не поступило';
+                    addLog('Конец ленты: новых уникальных роликов от сервера нет');
                   }
+                } else {
+                  statusEl.textContent = 'Конец выдачи сервера для текущей сессии';
+                  addLog('has_more=false — новых видео нет');
                 }
               }
 
@@ -1112,16 +1131,14 @@ jobs:
           </body>
           </html>
           """)
-
-          os.chmod("gradlew", 0o755)
           EOF
 
       - name: Assemble Debug APK
         run: |
           set -o pipefail
           ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log || {
-            echo "=== LAST 80 LINES OF BUILD LOG ==="
-            tail -n 80 build.log
+            echo "=== LAST 100 LINES OF BUILD LOG ==="
+            tail -n 100 build.log
             exit 1
           }
 
