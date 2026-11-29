@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 26
-                  versionName = "6.0"
+                  versionCode = 27
+                  versionName = "7.0"
               }
 
               buildTypes {
@@ -165,6 +165,7 @@ jobs:
           import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
           import okhttp3.OkHttpClient
           import okhttp3.Request
+          import org.json.JSONArray
           import org.json.JSONObject
           import java.io.File
           import java.io.FileOutputStream
@@ -176,6 +177,13 @@ jobs:
           import java.util.concurrent.TimeUnit
           import kotlin.math.abs
           import kotlin.random.Random
+
+          data class ProxyNode(
+              val host: String,
+              val port: Int,
+              val type: String, // "HTTP" or "SOCKS5"
+              val country: String
+          )
 
           data class AuthorProfile(
               val uniqueId: String,
@@ -329,6 +337,14 @@ jobs:
               @Volatile
               private var proxyType: String = "HTTP"
 
+              private val directClient: OkHttpClient = OkHttpClient.Builder()
+                  .followRedirects(true)
+                  .followSslRedirects(true)
+                  .connectTimeout(4, TimeUnit.SECONDS)
+                  .readTimeout(6, TimeUnit.SECONDS)
+                  .callTimeout(8, TimeUnit.SECONDS)
+                  .build()
+
               @Volatile
               private var apiClient: OkHttpClient = buildApiClient()
 
@@ -378,9 +394,9 @@ jobs:
                   apiClient = buildApiClient()
                   videoClient = buildVideoClient()
                   if (proxyHost.isNotEmpty() && proxyPort in 1..65535) {
-                      onLog("Прокси включён: ${this.proxyType} $proxyHost:$proxyPort")
+                      onLog("Прокси активен: ${this.proxyType} $proxyHost:$proxyPort")
                   } else {
-                      onLog("Прокси отключён: прямой маршрут")
+                      onLog("Прокси сброшен: DIRECT IP")
                   }
               }
 
@@ -390,6 +406,87 @@ jobs:
                   } else {
                       "DIRECT IP"
                   }
+              }
+
+              fun autoFindWorkingProxyForRegion(region: String): ProxyNode? {
+                  val reg = region.uppercase()
+                  onLog("Автоподбор прокси для гео [$reg]...")
+                  val candidates = LinkedHashSet<ProxyNode>()
+
+                  try {
+                      val scrapeUrl = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&country=$reg&proxy_format=ipport&format=json&timeout=3500"
+                      val req = Request.Builder().url(scrapeUrl).header("User-Agent", USER_AGENT).build()
+                      directClient.newCall(req).execute().use { resp ->
+                          val body = resp.body?.string() ?: ""
+                          if (resp.isSuccessful && body.isNotEmpty()) {
+                              val root = JSONObject(body)
+                              val arr = root.optJSONArray("proxies") ?: JSONArray()
+                              for (i in 0 until arr.length().coerceAtMost(25)) {
+                                  val obj = arr.optJSONObject(i) ?: continue
+                                  val ip = obj.optString("ip", "")
+                                  val prt = obj.optInt("port", 0)
+                                  val proto = obj.optString("protocol", "http").uppercase()
+                                  if (ip.isNotBlank() && prt in 1..65535) {
+                                      val pType = if (proto.contains("SOCKS")) "SOCKS5" else "HTTP"
+                                      candidates.add(ProxyNode(ip, prt, pType, reg))
+                                  }
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+
+                  try {
+                      val geonodeUrl = "https://proxylist.geonode.com/api/proxy-list?country=$reg&limit=20&page=1&sort_by=lastChecked&sort_type=desc"
+                      val req = Request.Builder().url(geonodeUrl).header("User-Agent", USER_AGENT).build()
+                      directClient.newCall(req).execute().use { resp ->
+                          val body = resp.body?.string() ?: ""
+                          if (resp.isSuccessful && body.isNotEmpty()) {
+                              val root = JSONObject(body)
+                              val arr = root.optJSONArray("data") ?: JSONArray()
+                              for (i in 0 until arr.length()) {
+                                  val obj = arr.optJSONObject(i) ?: continue
+                                  val ip = obj.optString("ip", "")
+                                  val prt = obj.optString("port", "0").toIntOrNull() ?: 0
+                                  val protos = obj.optJSONArray("protocols")
+                                  val p0 = protos?.optString(0, "http")?.uppercase() ?: "HTTP"
+                                  if (ip.isNotBlank() && prt in 1..65535) {
+                                      val pType = if (p0.contains("SOCKS")) "SOCKS5" else "HTTP"
+                                      candidates.add(ProxyNode(ip, prt, pType, reg))
+                                  }
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+
+                  onLog("Найдено кандидатов [$reg]: ${candidates.size}, проверяю живой узел...")
+
+                  for (node in candidates.take(12)) {
+                      val pType = if (node.type == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP
+                      val testClient = OkHttpClient.Builder()
+                          .proxy(Proxy(pType, InetSocketAddress(node.host, node.port)))
+                          .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                          .readTimeout(3000, TimeUnit.MILLISECONDS)
+                          .callTimeout(4000, TimeUnit.MILLISECONDS)
+                          .build()
+                      try {
+                          val probe = Request.Builder()
+                              .url("https://www.tiktok.com/explore")
+                              .header("User-Agent", USER_AGENT)
+                              .build()
+                          testClient.newCall(probe).execute().use { r ->
+                              if (r.code in 200..399) {
+                                  onLog("Живой прокси [$reg]: ${node.type} ${node.host}:${node.port} (HTTP ${r.code})")
+                                  return node
+                              }
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+
+                  onLog("Живой прокси для [$reg] не найден — оставляю текущий маршрут (${proxyStatusLabel()})")
+                  return null
               }
 
               @Volatile
@@ -1200,6 +1297,7 @@ jobs:
           import androidx.media3.common.PlaybackParameters
           import androidx.media3.common.Player
           import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.AspectRatioFrameLayout
           import androidx.media3.ui.PlayerView
           import java.io.File
           import java.text.SimpleDateFormat
@@ -1241,6 +1339,7 @@ jobs:
               private lateinit var titleView: TextView
 
               private lateinit var profileCircleBtn: TextView
+              private lateinit var likeBtn: Button
               private lateinit var commentsBtn: Button
               private lateinit var proxyBtn: Button
               private lateinit var logsBtn: Button
@@ -1249,6 +1348,8 @@ jobs:
               private lateinit var drawerTitle: TextView
               private lateinit var drawerBody: TextView
               private lateinit var proxyBox: LinearLayout
+              private lateinit var proxyAutoBtn: Button
+              private lateinit var proxyDirectBtn: Button
               private lateinit var proxyHostInput: EditText
               private lateinit var proxyPortInput: EditText
               private lateinit var proxyTypeSpinner: Spinner
@@ -1259,6 +1360,7 @@ jobs:
               private lateinit var drawerCopyBtn: Button
 
               private val items = ArrayList<VideoItem>()
+              private val likedIds = HashSet<String>()
               private val remoteCommentsCache = HashMap<String, List<Pair<String, String>>>()
               private val customCommentsByVideo = HashMap<String, MutableList<Pair<String, String>>>()
               private val knownIds = HashSet<String>()
@@ -1281,7 +1383,7 @@ jobs:
                       if (!isRewindingHolding) return
                       runCatching {
                           val cur = exoPlayer.currentPosition
-                          val nextPos = (cur - 400L).coerceAtLeast(0L)
+                          val nextPos = (cur - 220L).coerceAtLeast(0L)
                           exoPlayer.seekTo(nextPos)
                           syncPauseTimeline()
                           if (nextPos == 0L) {
@@ -1291,7 +1393,7 @@ jobs:
                               }
                           }
                       }
-                      mainHandler.postDelayed(this, 85L)
+                      mainHandler.postDelayed(this, 65L)
                   }
               }
 
@@ -1366,6 +1468,18 @@ jobs:
                   }
               }
 
+              private fun refreshLikeButton(item: VideoItem?) {
+                  if (item == null) {
+                      likeBtn.text = "❤️ 0"
+                      likeBtn.setTextColor(Color.WHITE)
+                      return
+                  }
+                  val isLiked = likedIds.contains(item.id)
+                  val total = item.diggCount + if (isLiked) 1L else 0L
+                  likeBtn.text = "❤️ ${formatCount(total)}"
+                  likeBtn.setTextColor(if (isLiked) Color.parseColor("#fe2c55") else Color.WHITE)
+              }
+
               private fun togglePauseBySingleTap() {
                   if (activeDrawerMode != "NONE") {
                       closeDrawer()
@@ -1376,14 +1490,14 @@ jobs:
                           exoPlayer.playWhenReady = false
                           pauseOverlayBar.visibility = View.VISIBLE
                           syncPauseTimeline()
-                          showHud("❚❚ ПАУЗА", 850L)
+                          showHud("❚❚ ПАУЗА", 800L)
                           mainHandler.removeCallbacks(timelineRunnable)
                           mainHandler.post(timelineRunnable)
                       } else {
                           exoPlayer.playWhenReady = true
                           pauseOverlayBar.visibility = View.GONE
                           mainHandler.removeCallbacks(timelineRunnable)
-                          showHud("▶ ИГРАЕТ", 700L)
+                          showHud("▶ ИГРАЕТ", 650L)
                       }
                   }
               }
@@ -1436,7 +1550,10 @@ jobs:
 
               private fun startReverseHold() {
                   isRewindingHolding = true
-                  runCatching { exoPlayer.playWhenReady = false }
+                  runCatching {
+                      exoPlayer.playWhenReady = false
+                      exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                  }
                   showHud("◀ РЕВЕРС", 0L)
                   mainHandler.removeCallbacks(rewindRunnable)
                   mainHandler.post(rewindRunnable)
@@ -1518,12 +1635,12 @@ jobs:
                           }
                       }
                       "PROXY" -> {
-                          drawerTitle.text = "Гео / Прокси"
+                          drawerTitle.text = "Гео / Авто-прокси"
                           proxyBox.visibility = View.VISIBLE
                           drawerBody.text = buildString {
                               append("Маршрут: ${engine.proxyStatusLabel()}\n")
                               append("Регион: ${selectedRegion()}\n\n")
-                              append("Укажи HTTP или SOCKS5 прокси (или системный VPN) для реального гео-IP и нажми «Применить».")
+                              append("Нажми «Авто-прокси по гео» для поиска и проверки рабочего прокси под выбранный регион или укажи свой хост/порт.")
                           }
                       }
                       "LOGS" -> {
@@ -1608,8 +1725,8 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  window.statusBarColor = Color.parseColor("#090b10")
-                  window.navigationBarColor = Color.parseColor("#090b10")
+                  window.statusBarColor = Color.parseColor("#07090e")
+                  window.navigationBarColor = Color.parseColor("#07090e")
 
                   val videoCacheDir = File(cacheDir, "tt_videos")
                   engine = TikTokGuestEngine(videoCacheDir) { msg -> appendLog(msg) }
@@ -1650,7 +1767,7 @@ jobs:
                   }
 
                   rootStage = FrameLayout(this).apply {
-                      setBackgroundColor(Color.parseColor("#090b10"))
+                      setBackgroundColor(Color.parseColor("#07090e"))
                       layoutParams = ViewGroup.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT
@@ -1660,6 +1777,7 @@ jobs:
                   playerView = PlayerView(this).apply {
                       player = exoPlayer
                       useController = false
+                      resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1678,7 +1796,7 @@ jobs:
                   val topBar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
-                      background = cardBg("#a6090b10", 0)
+                      background = cardBg("#9907090e", 0)
                       setPadding(dp(12), dp(10), dp(12), dp(10))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1688,8 +1806,8 @@ jobs:
                   }
 
                   val brandLabel = TextView(this).apply {
-                      text = "TT STUDIO"
-                      textSize = 14.5f
+                      text = "TT"
+                      textSize = 15f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
                   }
@@ -1700,7 +1818,7 @@ jobs:
                           android.R.layout.simple_spinner_dropdown_item,
                           regions
                       )
-                      background = cardBg("#181d27", 12, "#2c3547")
+                      background = cardBg("#161b26", 12, "#2a3447")
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1712,7 +1830,7 @@ jobs:
                   statusView = TextView(this).apply {
                       text = "Старт..."
                       textSize = 11.5f
-                      setTextColor(Color.parseColor("#cbd5e1"))
+                      setTextColor(Color.parseColor("#e2e8f0"))
                       maxLines = 1
                       val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                       lp.leftMargin = dp(8)
@@ -1725,7 +1843,7 @@ jobs:
                       textSize = 12f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#181d27", 12, "#2c3547")
+                      background = cardBg("#161b26", 12, "#2a3447")
                       setPadding(dp(8), dp(4), dp(8), dp(4))
                   }
 
@@ -1736,11 +1854,11 @@ jobs:
 
                   gestureHudView = TextView(this).apply {
                       visibility = View.GONE
-                      textSize = 16f
+                      textSize = 16.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#d9101520", 16, "#25f4ee")
-                      setPadding(dp(18), dp(9), dp(18), dp(9))
+                      background = cardBg("#e00c111b", 16, "#25f4ee")
+                      setPadding(dp(20), dp(10), dp(20), dp(10))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1751,7 +1869,7 @@ jobs:
                   pauseOverlayBar = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       visibility = View.GONE
-                      background = cardBg("#e0101520", 16, "#2c3547")
+                      background = cardBg("#e60c111b", 16, "#2b3548")
                       setPadding(dp(14), dp(10), dp(14), dp(10))
                       val lp = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1759,8 +1877,8 @@ jobs:
                           Gravity.BOTTOM
                       )
                       lp.leftMargin = dp(14)
-                      lp.rightMargin = dp(76)
-                      lp.bottomMargin = dp(86)
+                      lp.rightMargin = dp(78)
+                      lp.bottomMargin = dp(84)
                       layoutParams = lp
                   }
 
@@ -1809,7 +1927,7 @@ jobs:
                           Gravity.END or Gravity.BOTTOM
                       )
                       lp.rightMargin = dp(10)
-                      lp.bottomMargin = dp(115)
+                      lp.bottomMargin = dp(105)
                       layoutParams = lp
                   }
 
@@ -1824,17 +1942,36 @@ jobs:
                       setOnClickListener { openDrawer("PROFILE") }
                   }
 
-                  commentsBtn = Button(this).apply {
-                      text = "💬 0"
-                      textSize = 12f
+                  likeBtn = Button(this).apply {
+                      text = "❤️ 0"
+                      textSize = 11.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#b8151b26", 14, "#313b4f")
+                      background = cardBg("#b8121824", 14, "#2f394e")
                       minHeight = 0
                       minimumHeight = 0
-                      setPadding(dp(8), dp(8), dp(8), dp(8))
-                      val lp = LinearLayout.LayoutParams(dp(58), dp(42))
+                      setPadding(dp(6), dp(8), dp(6), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(60), dp(42))
                       lp.topMargin = dp(12)
+                      layoutParams = lp
+                      setOnClickListener {
+                          val cur = items.getOrNull(currentIndex) ?: return@setOnClickListener
+                          if (!likedIds.add(cur.id)) likedIds.remove(cur.id)
+                          refreshLikeButton(cur)
+                      }
+                  }
+
+                  commentsBtn = Button(this).apply {
+                      text = "💬 0"
+                      textSize = 11.5f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#b8121824", 14, "#2f394e")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(6), dp(8), dp(6), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(60), dp(42))
+                      lp.topMargin = dp(10)
                       layoutParams = lp
                       setOnClickListener { openDrawer("COMMENTS") }
                   }
@@ -1844,11 +1981,11 @@ jobs:
                       textSize = 11f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#b8151b26", 14, "#313b4f")
+                      background = cardBg("#b8121824", 14, "#2f394e")
                       minHeight = 0
                       minimumHeight = 0
-                      setPadding(dp(8), dp(8), dp(8), dp(8))
-                      val lp = LinearLayout.LayoutParams(dp(58), dp(38))
+                      setPadding(dp(6), dp(8), dp(6), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(60), dp(38))
                       lp.topMargin = dp(10)
                       layoutParams = lp
                       setOnClickListener { openDrawer("PROXY") }
@@ -1859,25 +1996,26 @@ jobs:
                       textSize = 11f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#b8151b26", 14, "#313b4f")
+                      background = cardBg("#b8121824", 14, "#2f394e")
                       minHeight = 0
                       minimumHeight = 0
-                      setPadding(dp(8), dp(8), dp(8), dp(8))
-                      val lp = LinearLayout.LayoutParams(dp(58), dp(38))
+                      setPadding(dp(6), dp(8), dp(6), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(60), dp(38))
                       lp.topMargin = dp(10)
                       layoutParams = lp
                       setOnClickListener { openDrawer("LOGS") }
                   }
 
                   rightRail.addView(profileCircleBtn)
+                  rightRail.addView(likeBtn)
                   rightRail.addView(commentsBtn)
                   rightRail.addView(proxyBtn)
                   rightRail.addView(logsBtn)
 
                   val bottomCaption = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#a6090b10"))
-                      setPadding(dp(14), dp(10), dp(76), dp(14))
+                      background = cardBg("#b807090e", 0)
+                      setPadding(dp(14), dp(10), dp(78), dp(14))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1887,14 +2025,14 @@ jobs:
 
                   authorView = TextView(this).apply {
                       text = "@guest"
-                      textSize = 14f
+                      textSize = 14.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
                   }
 
                   titleView = TextView(this).apply {
                       text = "Тап: пауза • 2x тап: ±5с • удержание: право 2x / лево реверс • свайп: лента"
-                      textSize = 12f
+                      textSize = 12.5f
                       setTextColor(Color.WHITE)
                       maxLines = 2
                       val lp = LinearLayout.LayoutParams(
@@ -1911,11 +2049,11 @@ jobs:
                   sideDrawer = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       visibility = View.GONE
-                      background = cardBg("#f7111622", 18, "#25f4ee")
+                      background = cardBg("#f80e131e", 18, "#25f4ee")
                       setPadding(dp(13), dp(13), dp(13), dp(13))
                       val lp = FrameLayout.LayoutParams(
-                          dp(282),
-                          dp(445),
+                          dp(286),
+                          dp(460),
                           Gravity.END or Gravity.CENTER_VERTICAL
                       )
                       lp.rightMargin = dp(8)
@@ -1940,7 +2078,7 @@ jobs:
                       textSize = 11f
                       visibility = View.GONE
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#202736", 8, "#334155")
+                      background = cardBg("#1e2534", 8, "#334155")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -1961,7 +2099,7 @@ jobs:
                       text = "✕"
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#2a3244", 8)
+                      background = cardBg("#283042", 8)
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -1983,13 +2121,82 @@ jobs:
                       layoutParams = lp
                   }
 
+                  val proxyQuickRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  proxyAutoBtn = Button(this).apply {
+                      text = "Авто-прокси по гео"
+                      textSize = 11f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#1d4ed8", 8)
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnClickListener {
+                          val reg = selectedRegion()
+                          drawerBody.text = "Подбираю и проверяю прокси для [$reg]..."
+                          ioPool.execute {
+                              val found = engine.autoFindWorkingProxyForRegion(reg)
+                              runOnUiThread {
+                                  if (found != null) {
+                                      proxyHostInput.setText(found.host)
+                                      proxyPortInput.setText(found.port.toString())
+                                      proxyTypeSpinner.setSelection(if (found.type == "SOCKS5") 1 else 0)
+                                      engine.configureProxy(found.host, found.port, found.type)
+                                      drawerBody.text = "Подключён прокси [$reg]:\n${found.type} ${found.host}:${found.port}\n\nПерезапускаю ленту..."
+                                      loadBatchAsync(reset = true, forceNewSession = true)
+                                  } else {
+                                      drawerBody.text = "Не удалось найти живой прокси для [$reg]. Попробуй другой регион или задай прокси вручную."
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  proxyDirectBtn = Button(this).apply {
+                      text = "DIRECT"
+                      textSize = 11f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#1b2230", 8, "#334155")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(6)
+                      layoutParams = lp
+                      setOnClickListener {
+                          proxyHostInput.setText("")
+                          proxyPortInput.setText("")
+                          engine.configureProxy("", 0, "HTTP")
+                          drawerBody.text = "Режим: DIRECT IP\n\nПерезапускаю ленту..."
+                          loadBatchAsync(reset = true, forceNewSession = true)
+                      }
+                  }
+
+                  proxyQuickRow.addView(proxyAutoBtn)
+                  proxyQuickRow.addView(proxyDirectBtn)
+
                   proxyHostInput = EditText(this).apply {
-                      hint = "Хост прокси (пусто = без прокси)"
+                      hint = "Хост прокси (вручную)"
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1a202c", 8, "#334155")
+                      background = cardBg("#181e2a", 8, "#334155")
                       setPadding(dp(8), dp(6), dp(8), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
                   }
 
                   val proxyRow2 = LinearLayout(this).apply {
@@ -2008,7 +2215,7 @@ jobs:
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1a202c", 8, "#334155")
+                      background = cardBg("#181e2a", 8, "#334155")
                       setPadding(dp(8), dp(6), dp(8), dp(6))
                       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   }
@@ -2019,7 +2226,7 @@ jobs:
                           android.R.layout.simple_spinner_dropdown_item,
                           listOf("HTTP", "SOCKS5")
                       )
-                      background = cardBg("#1a202c", 8, "#334155")
+                      background = cardBg("#181e2a", 8, "#334155")
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2029,7 +2236,7 @@ jobs:
                   }
 
                   proxyApplyBtn = Button(this).apply {
-                      text = "Применить"
+                      text = "Применить прокси"
                       textSize = 11.5f
                       setTextColor(Color.WHITE)
                       background = cardBg("#fe2c55", 8)
@@ -2053,6 +2260,7 @@ jobs:
 
                   proxyRow2.addView(proxyPortInput)
                   proxyRow2.addView(proxyTypeSpinner)
+                  proxyBox.addView(proxyQuickRow)
                   proxyBox.addView(proxyHostInput)
                   proxyBox.addView(proxyRow2)
                   proxyBox.addView(proxyApplyBtn)
@@ -2087,7 +2295,7 @@ jobs:
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1a202c", 10, "#334155")
+                      background = cardBg("#181e2a", 10, "#334155")
                       setPadding(dp(10), dp(6), dp(10), dp(6))
                       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   }
@@ -2395,6 +2603,7 @@ jobs:
                   titleView.text = item.title
                   statusView.text = "[${selectedRegion()}] #${index + 1}"
 
+                  refreshLikeButton(item)
                   val extraComments = (remoteCommentsCache[item.id]?.size ?: 0) + (customCommentsByVideo[item.id]?.size ?: 0)
                   commentsBtn.text = "💬 ${formatCount(item.commentCount + extraComments)}"
 
