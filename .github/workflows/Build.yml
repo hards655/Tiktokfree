@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 28
-                  versionName = "8.0"
+                  versionCode = 29
+                  versionName = "8.1"
               }
 
               buildTypes {
@@ -457,7 +457,11 @@ jobs:
                                   val ip = obj.optString("ip", "")
                                   val prt = obj.optString("port", "0").toIntOrNull() ?: 0
                                   val protos = obj.optJSONArray("protocols")
-                                  val p0 = protos?.optString(0, "http")?.uppercase() ?: "HTTP"
+                                  val p0 = if (protos != null && protos.length() > 0) {
+                                      protos.optString(0, "http").uppercase()
+                                  } else {
+                                      "HTTP"
+                                  }
                                   if (ip.isNotBlank() && prt in 1..65535) {
                                       val pType = if (p0.contains("SOCKS")) "SOCKS5" else "HTTP"
                                       candidates.add(ProxyNode(ip, prt, pType, reg))
@@ -1301,6 +1305,7 @@ jobs:
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
+          import android.os.SystemClock
           import android.text.method.ScrollingMovementMethod
           import android.view.Gravity
           import android.view.MotionEvent
@@ -1847,7 +1852,7 @@ jobs:
                   playerView = PlayerView(this).apply {
                       player = exoPlayer
                       useController = false
-                      resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                      setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2438,7 +2443,7 @@ jobs:
                           MotionEvent.ACTION_DOWN -> {
                               downX = event.x
                               downY = event.y
-                              downTimeMs = android.os.SystemClock.uptimeMillis()
+                              downTimeMs = SystemClock.uptimeMillis()
                               isHoldTriggered = false
                               cancelHoldCheck()
                               mainHandler.postDelayed(holdCheckRunnable, HOLD_TRIGGER_MS)
@@ -2460,7 +2465,7 @@ jobs:
                                   return@setOnTouchListener true
                               }
 
-                              val upTime = android.os.SystemClock.uptimeMillis()
+                              val upTime = SystemClock.uptimeMillis()
                               val dx = event.x - downX
                               val dy = event.y - downY
 
@@ -2785,8 +2790,8 @@ jobs:
               sleep "$sleep_sec"
               attempt=$((attempt + 1))
             else
-              echo "=== COMPILER / RESOLVE ERRORS ==="
-              grep -E "(^e:|error:|FAILURE:|Caused by:|429 Too Many Requests)" build.log | tail -n 60
+              echo "=== KOTLIN / COMPILER ERRORS ==="
+              grep -E "(^e:.*kt:|error:|FAILURE:|Caused by:|429 Too Many Requests)" build.log | tail -n 80
               echo "=== LAST 80 LINES ==="
               tail -n 80 build.log
               exit 1
