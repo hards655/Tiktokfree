@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 13
-                  versionName = "2.9"
+                  versionCode = 14
+                  versionName = "3.0"
               }
 
               buildTypes {
@@ -177,7 +177,8 @@ jobs:
               val author: String,
               val title: String,
               val regionHint: String,
-              val urls: List<String>
+              val urls: List<String>,
+              val localFile: File? = null
           )
 
           data class FeedBatchResult(
@@ -294,7 +295,7 @@ jobs:
               }
 
               fun clearVideoCache() {
-                  if (!cacheDir.exists()) return
+                  if (!cacheDir.exists()) cacheDir.mkdirs()
                   cacheDir.listFiles()?.forEach { f ->
                       if (f.isFile) runCatching { f.delete() }
                   }
@@ -498,13 +499,14 @@ jobs:
               }
 
               fun downloadVideoToCache(item: VideoItem): File? {
+                  if (!cacheDir.exists()) cacheDir.mkdirs()
                   val safeName = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".mp4"
                   val targetFile = File(cacheDir, safeName)
                   if (targetFile.exists() && targetFile.length() > 1024L) {
                       return targetFile
                   }
 
-                  val tmpFile = File(cacheDir, "$safeName.tmp")
+                  val tmpFile = File(cacheDir, "$safeName.${Thread.currentThread().id}.tmp")
                   val statuses = ArrayList<String>()
 
                   for ((idx, candidateUrl) in item.urls.withIndex()) {
@@ -551,12 +553,13 @@ jobs:
                               if (total >= 1024L) {
                                   if (targetFile.exists()) targetFile.delete()
                                   tmpFile.renameTo(targetFile)
-                                  onLog("Видео ${item.id}: готово (${total / 1024} КБ, зеркало #${idx + 1})")
-                                  return targetFile
-                              } else {
-                                  tmpFile.delete()
-                                  if (total >= 0L) statuses.add("#${idx + 1}:short(${total}B)")
+                                  if (targetFile.exists() && targetFile.length() >= 1024L) {
+                                      onLog("Видео ${item.id}: готово (${total / 1024} КБ, зеркало #${idx + 1})")
+                                      return targetFile
+                                  }
                               }
+                              tmpFile.delete()
+                              if (total >= 0L) statuses.add("#${idx + 1}:short(${total}B)")
                           }
                       } catch (e: Exception) {
                           tmpFile.delete()
@@ -619,7 +622,7 @@ jobs:
                           }
 
                           if (collected.isNotEmpty()) {
-                              out.add(VideoItem(vid, author, desc, regionHint, collected.toList()))
+                              out.add(VideoItem(vid, author, desc, regionHint, collected.toList(), null))
                           }
                       }
                   } catch (_: Exception) {
@@ -1050,9 +1053,17 @@ jobs:
                   return if (pos in regions.indices) regions[pos] else "US"
               }
 
+              private fun maybePrefetchNextBatch(currentPosOneBased: Int) {
+                  if (!hasMore || isFetching.get()) return
+                  val posInDecade = if (currentPosOneBased <= 0) 0 else ((currentPosOneBased - 1) % 10) + 1
+                  if (posInDecade >= 7) {
+                      appendLog("Автоподгрузка следующей пачки (ролик #$currentPosOneBased)")
+                      loadBatch(reset = false, forceNewSession = false)
+                  }
+              }
+
               private fun loadBatch(reset: Boolean, forceNewSession: Boolean) {
                   if (!isFetching.compareAndSet(false, true)) {
-                      runOnUiThread { statusView.text = "Подожди, пачка уже качается..." }
                       return
                   }
 
@@ -1067,12 +1078,16 @@ jobs:
                       hasMore = false
                       updateCounter()
                       if (forceNewSession) {
-                          ioPool.execute { engine.clearVideoCache() }
+                          engine.clearVideoCache()
                       }
                   }
 
                   runOnUiThread {
-                      statusView.text = "Качаю пачку до 10 видео [$region] cursor=$cursor..."
+                      statusView.text = if (reset) {
+                          "Качаю пачку до 10 видео [$region] cursor=$cursor..."
+                      } else {
+                          statusView.text
+                      }
                   }
 
                   ioPool.execute {
@@ -1086,12 +1101,12 @@ jobs:
                           if (activeGen != sessionGeneration.get()) return@execute
 
                           cursor = batch.nextCursor
-                          hasMore = batch.hasMore
+                          hasMore = batch.hasMore || batch.items.isNotEmpty()
 
                           val readyItems = ArrayList<VideoItem>(10)
                           val tasks = ArrayList<Future<Pair<VideoItem, File?>>>()
 
-                          for (vid in batch.items.take(18)) {
+                          for (vid in batch.items.take(20)) {
                               if (activeGen != sessionGeneration.get()) return@execute
                               tasks.add(dlPool.submit(Callable {
                                   if (activeGen != sessionGeneration.get()) return@Callable Pair(vid, null)
@@ -1105,7 +1120,7 @@ jobs:
                               try {
                                   val (vid, file) = fut.get(12, TimeUnit.SECONDS)
                                   if (file != null && file.exists() && file.length() > 1024L) {
-                                      readyItems.add(vid)
+                                      readyItems.add(vid.copy(localFile = file))
                                   }
                               } catch (_: Exception) {
                               }
@@ -1122,9 +1137,9 @@ jobs:
                                   if (reset || currentIndex < 0) {
                                       playIndex(startAt)
                                   } else {
-                                      statusView.text = "Готово пачкой: +${readyItems.size} (всего ${items.size})"
+                                      appendLog("Подгружена пачка: +${readyItems.size} (всего ${items.size})")
                                   }
-                              } else {
+                              } else if (reset) {
                                   statusView.text = if (batch.err.isNotEmpty()) {
                                       "Ошибка: ${batch.err}"
                                   } else {
@@ -1150,24 +1165,27 @@ jobs:
 
               private fun playIndex(index: Int) {
                   if (index !in items.indices) return
+                  val item = items[index]
+                  val localFile = item.localFile
+                  if (localFile == null || !localFile.exists() || localFile.length() <= 1024L) {
+                      appendLog("Пропуск ${item.id}: файл не готов")
+                      if (index + 1 < items.size) {
+                          playIndex(index + 1)
+                      }
+                      return
+                  }
+
                   currentIndex = index
                   updateCounter()
 
-                  val item = items[index]
                   authorView.text = "@${item.author}"
                   titleView.text = item.title
                   statusView.text = "[${selectedRegion()}] Ролик #${index + 1}"
 
-                  val safeName = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".mp4"
-                  val localFile = File(File(cacheDir, "tt_videos"), safeName)
-                  if (localFile.exists() && localFile.length() > 1024L) {
-                      appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
-                      videoView.setVideoPath(localFile.absolutePath)
-                      videoView.start()
-                  } else {
-                      appendLog("Файл для ${item.id} не найден в кэше")
-                      statusView.text = "Файл видео не найден"
-                  }
+                  appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
+                  videoView.setVideoPath(localFile.absolutePath)
+                  videoView.start()
+                  maybePrefetchNextBatch(index + 1)
               }
 
               override fun onDestroy() {
