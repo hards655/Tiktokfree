@@ -109,8 +109,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 8
-                  versionName = "2.4"
+                  versionCode = 9
+                  versionName = "2.5"
               }
 
               buildTypes {
@@ -183,6 +183,7 @@ jobs:
           import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.TimeUnit
           import kotlin.math.abs
+          import kotlin.random.Random
 
           data class VideoItem(
               val id: String,
@@ -212,6 +213,8 @@ jobs:
                   const val BROWSER_VERSION =
                       "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                   const val MAX_VIDEO_BYTES = 15L * 1024L * 1024L
+                  private val CATEGORIES = listOf("110", "111", "112", "113", "114")
+                  private val START_CURSORS = listOf(0, 12, 24, 36, 48, 60)
               }
 
               private class SessionCookieJar : CookieJar {
@@ -285,10 +288,25 @@ jobs:
               @Volatile
               private var currentRegion: String = "US"
 
+              @Volatile
+              private var primaryCategory: String = "110"
+
               private val seenByRegion = ConcurrentHashMap<String, HashSet<String>>()
 
               init {
                   if (!cacheDir.exists()) cacheDir.mkdirs()
+              }
+
+              fun clearVideoCache() {
+                  if (!cacheDir.exists()) return
+                  cacheDir.listFiles()?.forEach { f ->
+                      if (f.isFile) runCatching { f.delete() }
+                  }
+                  onLog("Кэш видео очищен")
+              }
+
+              fun pickRandomStartCursor(): Int {
+                  return START_CURSORS[Random.nextInt(START_CURSORS.size)]
               }
 
               private fun regionSeenSet(reg: String): HashSet<String> {
@@ -299,6 +317,7 @@ jobs:
               fun createFreshSession(region: String) {
                   val reg = region.ifBlank { "US" }.uppercase()
                   currentRegion = if (reg == "TTP2") "US" else reg
+                  primaryCategory = CATEGORIES[Random.nextInt(CATEGORIES.size)]
                   regionSeenSet(currentRegion).clear()
 
                   val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
@@ -307,7 +326,7 @@ jobs:
                   val csrf = UUID.randomUUID().toString().replace("-", "").take(32)
 
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
-                  onLog("Сессия [$currentRegion] web_id=$webId -> прогрев /explore")
+                  onLog("Сессия [$currentRegion] cat=$primaryCategory web_id=$webId -> прогрев /explore")
 
                   try {
                       val warmupReq = Request.Builder()
@@ -382,8 +401,8 @@ jobs:
                   }
 
                   val combos = listOf(
-                      Pair(targetRegion, "110"),
-                      Pair(targetRegion, "111"),
+                      Pair(targetRegion, primaryCategory),
+                      Pair(targetRegion, if (primaryCategory == "110") "111" else "110"),
                       Pair("GB", "110")
                   )
 
@@ -449,7 +468,7 @@ jobs:
                   return FeedBatchResult(
                       items = freshItems,
                       nextCursor = nextCursor,
-                      hasMore = hasMore && freshItems.isNotEmpty(),
+                      hasMore = hasMore || freshItems.isNotEmpty(),
                       httpStatus = lastHttp,
                       ttStatus = lastTt,
                       rawLen = lastRawLen,
@@ -668,6 +687,7 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
+          import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.Executors
           import java.util.concurrent.atomic.AtomicBoolean
 
@@ -676,6 +696,7 @@ jobs:
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
               private val ioPool = Executors.newCachedThreadPool()
               private val isFetching = AtomicBoolean(false)
+              private val prefetchingIds = ConcurrentHashMap.newKeySet<String>()
 
               private lateinit var engine: TikTokGuestEngine
               private lateinit var statusView: TextView
@@ -1003,6 +1024,20 @@ jobs:
                   return if (pos in regions.indices) regions[pos] else "US"
               }
 
+              private fun prefetchAhead(fromIndex: Int) {
+                  val nextIdx = fromIndex + 1
+                  if (nextIdx !in items.indices) return
+                  val target = items[nextIdx]
+                  if (!prefetchingIds.add(target.id)) return
+                  ioPool.execute {
+                      try {
+                          engine.downloadVideoToCache(target)
+                      } finally {
+                          prefetchingIds.remove(target.id)
+                      }
+                  }
+              }
+
               private fun loadBatch(reset: Boolean, forceNewSession: Boolean) {
                   if (!isFetching.compareAndSet(false, true)) {
                       appendLog("Загрузка уже идёт...")
@@ -1011,16 +1046,20 @@ jobs:
 
                   val region = selectedRegion()
                   if (reset) {
+                      runOnUiThread { videoView.stopPlayback() }
                       items.clear()
                       currentIndex = -1
-                      cursor = 0
+                      cursor = if (forceNewSession) engine.pickRandomStartCursor() else 0
                       hasMore = false
                       updateCounter()
+                      if (forceNewSession) {
+                          ioPool.execute { engine.clearVideoCache() }
+                      }
                   }
 
                   runOnUiThread {
                       statusView.text = if (forceNewSession) {
-                          "Создание гостевой сессии [$region]..."
+                          "Создание гостевой сессии [$region] cursor=$cursor..."
                       } else {
                           "Загрузка ленты [$region] cursor=$cursor..."
                       }
@@ -1100,6 +1139,7 @@ jobs:
                       appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
                       videoView.setVideoPath(localFile.absolutePath)
                       videoView.start()
+                      prefetchAhead(index)
                   } else {
                       appendLog("Файл для ${item.id} не найден в кэше")
                       statusView.text = "Файл видео не найден"
