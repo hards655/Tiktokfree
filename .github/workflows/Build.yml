@@ -1,4 +1,4 @@
-name: Build TikTok Guest Feed APK
+name: Build Native TikTok Guest APK
 
 on:
   workflow_dispatch:
@@ -19,12 +19,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle Wrapper
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Generate full Android + Python Chaquopy project
+      - name: Generate Native Kotlin Android Project
         run: |
           python3 - << 'EOF'
           import os
@@ -37,17 +37,9 @@ jobs:
                   f.write(content.lstrip("\n"))
 
           write_file("gradle.properties", """
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
-          """)
-
-          write_file("gradle/wrapper/gradle-wrapper.properties", """
-          distributionBase=GRADLE_USER_HOME
-          distributionPath=wrapper/dists
-          distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip
-          zipStoreBase=GRADLE_USER_HOME
-          zipStorePath=wrapper/dists
           """)
 
           write_file("gradlew", """
@@ -61,7 +53,6 @@ jobs:
                   google()
                   mavenCentral()
                   gradlePluginPortal()
-                  maven { url = uri("https://chaquo.com/maven") }
               }
           }
 
@@ -70,12 +61,10 @@ jobs:
               repositories {
                   google()
                   mavenCentral()
-                  gradlePluginPortal()
-                  maven { url = uri("https://chaquo.com/maven") }
               }
           }
 
-          rootProject.name = "TikTokGuestFeedAPK"
+          rootProject.name = "TikTokGuestNative"
           include(":app")
           """)
 
@@ -83,7 +72,6 @@ jobs:
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
-              id("com.chaquo.python") version "15.0.1" apply false
           }
           """)
 
@@ -91,7 +79,6 @@ jobs:
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
-              id("com.chaquo.python")
           }
 
           android {
@@ -104,19 +91,11 @@ jobs:
                   targetSdk = 34
                   versionCode = 1
                   versionName = "1.0"
-
-                  ndk {
-                      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-                  }
               }
 
               buildTypes {
                   release {
                       isMinifyEnabled = false
-                      proguardFiles(
-                          getDefaultProguardFile("proguard-android-optimize.txt"),
-                          "proguard-rules.pro"
-                      )
                   }
                   debug {
                       isMinifyEnabled = false
@@ -133,25 +112,12 @@ jobs:
               }
           }
 
-          chaquopy {
-              defaultConfig {
-                  version = "3.11"
-                  pip {
-                      install("flask==3.0.3")
-                      install("requests==2.32.3")
-                  }
-              }
-          }
-
           dependencies {
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
-              implementation("com.google.android.material:material:1.12.0")
-              implementation("androidx.webkit:webkit:1.11.0")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
           }
           """)
-
-          write_file("app/proguard-rules.pro", "# Keep rules\n")
 
           write_file("app/src/main/AndroidManifest.xml", """
           <?xml version="1.0" encoding="utf-8"?>
@@ -181,29 +147,468 @@ jobs:
           </manifest>
           """)
 
+          write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt", """
+          package com.flvmefrkr.tiktokfeed
+
+          import android.net.Uri
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import okhttp3.Cookie
+          import okhttp3.CookieJar
+          import okhttp3.HttpUrl
+          import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.ByteArrayInputStream
+          import java.net.URLEncoder
+          import java.util.UUID
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.TimeUnit
+          import kotlin.math.abs
+
+          class TikTokGuestEngine {
+
+              companion object {
+                  const val USER_AGENT =
+                      "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+              }
+
+              private class MemoryCookieJar : CookieJar {
+                  private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+                  override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                      val host = url.host.removePrefix("www.")
+                      val list = store.getOrPut(host) { mutableListOf() }
+                      synchronized(list) {
+                          for (c in cookies) {
+                              list.removeAll { it.name == c.name && it.path == c.path }
+                              list.add(c)
+                          }
+                      }
+                  }
+
+                  override fun loadForRequest(url: HttpUrl): List<Cookie> {
+                      val now = System.currentTimeMillis()
+                      val result = mutableListOf<Cookie>()
+                      for ((domain, list) in store) {
+                          if (url.host == domain || url.host.endsWith(".$domain")) {
+                              synchronized(list) {
+                                  list.removeAll { it.expiresAt < now }
+                                  result.addAll(list)
+                              }
+                          }
+                      }
+                      return result
+                  }
+
+                  fun seedGuestCookies(webId: String, csrf: String, region: String) {
+                      store.clear()
+                      val base = "https://www.tiktok.com".toHttpUrlOrNull() ?: return
+                      val exp = System.currentTimeMillis() + 30L * 24 * 3600 * 1000
+                      val initial = listOf(
+                          Cookie.Builder().name("tt_csrf_token").value(csrf).domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("tt_webid").value(webId).domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("tt_webid_v2").value(webId).domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("cookie_enabled").value("true").domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("tiktok_webapp_theme").value("dark").domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("tt-target-idc").value(region.lowercase()).domain("tiktok.com").path("/").expiresAt(exp).build()
+                      )
+                      saveFromResponse(base, initial)
+                  }
+
+                  fun getCookieMap(): Map<String, String> {
+                      val map = LinkedHashMap<String, String>()
+                      for ((_, list) in store) {
+                          synchronized(list) {
+                              for (c in list) map[c.name] = c.value
+                          }
+                      }
+                      return map
+                  }
+              }
+
+              private val cookieJar = MemoryCookieJar()
+
+              private val client: OkHttpClient = OkHttpClient.Builder()
+                  .cookieJar(cookieJar)
+                  .followRedirects(true)
+                  .followSslRedirects(true)
+                  .connectTimeout(15, TimeUnit.SECONDS)
+                  .readTimeout(20, TimeUnit.SECONDS)
+                  .build()
+
+              @Volatile
+              private var webId: String = ""
+
+              @Volatile
+              private var currentRegion: String = "US"
+
+              private val pool = ArrayList<JSONObject>()
+              private val seenIds = HashSet<String>()
+              private var poolOffset = 0
+
+              @Synchronized
+              fun resetAndWarmup(region: String): JSONObject {
+                  currentRegion = region.ifBlank { "US" }.uppercase()
+                  val rawNum = abs(UUID.randomUUID().mostSignificantBits).toString() +
+                      abs(UUID.randomUUID().leastSignificantBits).toString()
+                  webId = rawNum.padEnd(19, '7').take(19)
+                  val csrf = UUID.randomUUID().toString().replace("-", "").take(32)
+
+                  cookieJar.seedGuestCookies(webId, csrf, currentRegion)
+
+                  var warmupCode = 0
+                  var warmupErr = ""
+                  try {
+                      val req = Request.Builder()
+                          .url("https://www.tiktok.com/explore")
+                          .header("User-Agent", USER_AGENT)
+                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                          .header("Accept-Language", languageForRegion(currentRegion))
+                          .header("Upgrade-Insecure-Requests", "1")
+                          .build()
+                      client.newCall(req).execute().use { resp ->
+                          warmupCode = resp.code
+                          resp.body?.string()
+                      }
+                  } catch (e: Exception) {
+                      warmupErr = e.message ?: "warmup_error"
+                  }
+
+                  val cookies = cookieJar.getCookieMap()
+                  val out = JSONObject()
+                  out.put("ok", true)
+                  out.put("region", currentRegion)
+                  out.put("web_id", webId)
+                  out.put("warmup_status", warmupCode)
+                  out.put("warmup_err", warmupErr)
+                  out.put("has_ttwid", cookies.containsKey("ttwid"))
+                  out.put("has_msToken", cookies.containsKey("msToken"))
+                  out.put("cookie_count", cookies.size)
+                  return out
+              }
+
+              @Synchronized
+              fun fetchFeed(regionInput: String, cursor: Int, count: Int, forceNewSession: Boolean): String {
+                  val targetRegion = regionInput.ifBlank { currentRegion }.uppercase()
+                  var sessionInfo: JSONObject? = null
+
+                  if (forceNewSession || webId.isEmpty() || targetRegion != currentRegion) {
+                      pool.clear()
+                      seenIds.clear()
+                      poolOffset = 0
+                      sessionInfo = resetAndWarmup(targetRegion)
+                  }
+
+                  val categories = listOf("110", "111", "105")
+                  val fetchedItems = ArrayList<JSONObject>()
+                  var lastHttp = 0
+                  var lastRawLen = 0
+                  var lastTtStatus = -1
+                  var lastErr = ""
+
+                  for ((attemptIdx, cat) in categories.withIndex()) {
+                      if (attemptIdx > 0) {
+                          sessionInfo = resetAndWarmup(targetRegion)
+                      }
+                      val cookies = cookieJar.getCookieMap()
+                      val urlBuilder = Uri.parse("https://www.tiktok.com/api/explore/item_list/").buildUpon()
+                          .appendQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
+                          .appendQueryParameter("aid", "1988")
+                          .appendQueryParameter("app_language", appLangForRegion(targetRegion))
+                          .appendQueryParameter("app_name", "tiktok_web")
+                          .appendQueryParameter("browser_language", languageForRegion(targetRegion).substringBefore(","))
+                          .appendQueryParameter("browser_name", "Mozilla")
+                          .appendQueryParameter("browser_online", "true")
+                          .appendQueryParameter("browser_platform", "Linux armv8l")
+                          .appendQueryParameter("browser_version", USER_AGENT.removePrefix("Mozilla/"))
+                          .appendQueryParameter("categoryType", cat)
+                          .appendQueryParameter("channel", "tiktok_web")
+                          .appendQueryParameter("cookie_enabled", "true")
+                          .appendQueryParameter("count", count.toString())
+                          .appendQueryParameter("cursor", cursor.toString())
+                          .appendQueryParameter("data_collection_enabled", "true")
+                          .appendQueryParameter("device_id", webId)
+                          .appendQueryParameter("device_platform", "web_pc")
+                          .appendQueryParameter("focus_state", "true")
+                          .appendQueryParameter("from_page", "explore")
+                          .appendQueryParameter("history_len", "2")
+                          .appendQueryParameter("is_fullscreen", "false")
+                          .appendQueryParameter("is_page_visible", "true")
+                          .appendQueryParameter("language", appLangForRegion(targetRegion))
+                          .appendQueryParameter("odinId", webId)
+                          .appendQueryParameter("os", "android")
+                          .appendQueryParameter("priority_region", targetRegion)
+                          .appendQueryParameter("region", targetRegion)
+                          .appendQueryParameter("screen_height", "915")
+                          .appendQueryParameter("screen_width", "412")
+                          .appendQueryParameter("tz_name", tzForRegion(targetRegion))
+                          .appendQueryParameter("webcast_language", appLangForRegion(targetRegion))
+
+                      val msToken = cookies["msToken"]
+                      if (!msToken.isNullOrBlank()) {
+                          urlBuilder.appendQueryParameter("msToken", msToken)
+                      }
+
+                      try {
+                          val req = Request.Builder()
+                              .url(urlBuilder.build().toString())
+                              .header("User-Agent", USER_AGENT)
+                              .header("Accept", "application/json, text/plain, */*")
+                              .header("Accept-Language", languageForRegion(targetRegion))
+                              .header("Referer", "https://www.tiktok.com/explore")
+                              .header("Origin", "https://www.tiktok.com")
+                              .build()
+
+                          client.newCall(req).execute().use { resp ->
+                              lastHttp = resp.code
+                              val bodyText = resp.body?.string() ?: ""
+                              lastRawLen = bodyText.length
+                              if (bodyText.isNotEmpty()) {
+                                  val parsed = parseItems(bodyText)
+                                  lastTtStatus = parsed.first
+                                  if (parsed.second.isNotEmpty()) {
+                                      fetchedItems.addAll(parsed.second)
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                          lastErr = e.message ?: "request_error"
+                      }
+
+                      if (fetchedItems.isNotEmpty()) break
+                  }
+
+                  for (it in fetchedItems) {
+                      val id = it.optString("id")
+                      if (id.isNotEmpty() && !seenIds.contains(id)) {
+                          seenIds.add(id)
+                          pool.add(it)
+                      }
+                  }
+
+                  val outArray = JSONArray()
+                  if (fetchedItems.isNotEmpty()) {
+                      for (it in fetchedItems) outArray.put(it)
+                  } else if (pool.isNotEmpty()) {
+                      val take = minOf(count, pool.size)
+                      for (i in 0 until take) {
+                          val src = pool[(poolOffset + i) % pool.size]
+                          val copy = JSONObject(src.toString())
+                          copy.put("id", "${src.optString("id")}_p${cursor}_$i")
+                          outArray.put(copy)
+                      }
+                      poolOffset = (poolOffset + take) % pool.size
+                  }
+
+                  val result = JSONObject()
+                  result.put("ok", true)
+                  result.put("region", targetRegion)
+                  result.put("cursor", cursor)
+                  result.put("next_cursor", cursor + maxOf(outArray.length(), count))
+                  result.put("http_status", lastHttp)
+                  result.put("raw_len", lastRawLen)
+                  result.put("tt_status", lastTtStatus)
+                  result.put("live_fetched", fetchedItems.size)
+                  result.put("pool_size", pool.size)
+                  result.put("err", lastErr)
+                  if (sessionInfo != null) {
+                      result.put("session", sessionInfo)
+                  }
+                  result.put("items", outArray)
+                  return result.toString()
+              }
+
+              fun interceptStream(request: WebResourceRequest): WebResourceResponse? {
+                  val uri = request.url ?: return null
+                  if (uri.host != "local.tt" || uri.path != "/stream") return null
+                  val videoUrl = uri.getQueryParameter("u") ?: return null
+                  if (!videoUrl.startsWith("http")) return null
+
+                  return try {
+                      val rangeHeader = request.requestHeaders["Range"] ?: "bytes=0-"
+                      val okReq = Request.Builder()
+                          .url(videoUrl)
+                          .header("User-Agent", USER_AGENT)
+                          .header("Referer", "https://www.tiktok.com/")
+                          .header("Origin", "https://www.tiktok.com")
+                          .header("Accept", "*/*")
+                          .header("Range", rangeHeader)
+                          .build()
+
+                      val resp = client.newCall(okReq).execute()
+                      val rawCtype = resp.header("Content-Type") ?: "video/mp4"
+                      val mime = if (rawCtype.contains("video", ignoreCase = true)) {
+                          rawCtype.substringBefore(";").trim()
+                      } else {
+                          "video/mp4"
+                      }
+
+                      val headers = HashMap<String, String>()
+                      headers["Access-Control-Allow-Origin"] = "*"
+                      headers["Accept-Ranges"] = resp.header("Accept-Ranges") ?: "bytes"
+                      resp.header("Content-Length")?.let { headers["Content-Length"] = it }
+                      resp.header("Content-Range")?.let { headers["Content-Range"] = it }
+
+                      val status = if (resp.code in 200..299) resp.code else 200
+                      val reason = if (status == 206) "Partial Content" else "OK"
+                      val bodyStream = resp.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0))
+
+                      WebResourceResponse(mime, null, status, reason, headers, bodyStream)
+                  } catch (e: Exception) {
+                      WebResourceResponse(
+                          "text/plain",
+                          "UTF-8",
+                          502,
+                          "Bad Gateway",
+                          mapOf("Access-Control-Allow-Origin" to "*"),
+                          ByteArrayInputStream((e.message ?: "stream_error").toByteArray())
+                      )
+                  }
+              }
+
+              private fun parseItems(raw: String): Pair<Int, List<JSONObject>> {
+                  val list = ArrayList<JSONObject>()
+                  var ttStatus = -1
+                  try {
+                      val root = JSONObject(raw)
+                      ttStatus = root.optInt("statusCode", root.optInt("status_code", -1))
+                      val arr = root.optJSONArray("itemList") ?: root.optJSONArray("aweme_list") ?: return Pair(ttStatus, list)
+
+                      for (i in 0 until arr.length()) {
+                          val entry = arr.optJSONObject(i) ?: continue
+                          val id = entry.optString("id", entry.optString("aweme_id", "item_$i"))
+                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(110)
+                          val authorObj = entry.optJSONObject("author")
+                          val author = authorObj?.optString("uniqueId")
+                              ?.takeIf { it.isNotBlank() }
+                              ?: authorObj?.optString("nickname")?.takeIf { it.isNotBlank() }
+                              ?: "guest"
+
+                          val videoObj = entry.optJSONObject("video") ?: continue
+                          var url = extractUrlFromPlayAddr(videoObj.opt("playAddr") ?: videoObj.opt("play_addr"))
+
+                          if (url.isEmpty()) {
+                              val bitrates = videoObj.optJSONArray("bitrateInfo")
+                              if (bitrates != null) {
+                                  for (b in 0 until bitrates.length()) {
+                                      val br = bitrates.optJSONObject(b) ?: continue
+                                      url = extractUrlFromPlayAddr(br.opt("PlayAddr") ?: br.opt("play_addr"))
+                                      if (url.isNotEmpty()) break
+                                  }
+                              }
+                          }
+
+                          if (url.isNotEmpty()) {
+                              val encoded = URLEncoder.encode(url, "UTF-8")
+                              val item = JSONObject()
+                              item.put("id", id)
+                              item.put("author", author)
+                              item.put("title", desc)
+                              item.put("url", url)
+                              item.put("proxy_url", "https://local.tt/stream?u=$encoded")
+                              list.add(item)
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+                  return Pair(ttStatus, list)
+              }
+
+              private fun extractUrlFromPlayAddr(node: Any?): String {
+                  if (node is String && node.startsWith("http")) return node
+                  if (node is JSONObject) {
+                      val urls = node.optJSONArray("urlList")
+                          ?: node.optJSONArray("url_list")
+                          ?: node.optJSONArray("UrlList")
+                      if (urls != null) {
+                          for (i in 0 until urls.length()) {
+                              val u = urls.optString(i)
+                              if (u.startsWith("http")) return u
+                          }
+                      }
+                  }
+                  return ""
+              }
+
+              private fun languageForRegion(region: String): String = when (region) {
+                  "UA" -> "uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7"
+                  "GB" -> "en-GB,en;q=0.9"
+                  "DE" -> "de-DE,de;q=0.9,en;q=0.8"
+                  "PL" -> "pl-PL,pl;q=0.9,en;q=0.8"
+                  "JP" -> "ja-JP,ja;q=0.9,en;q=0.8"
+                  "BR" -> "pt-BR,pt;q=0.9,en;q=0.8"
+                  "KZ" -> "ru-KZ,ru;q=0.9,kk;q=0.8,en;q=0.7"
+                  else -> "en-US,en;q=0.9"
+              }
+
+              private fun appLangForRegion(region: String): String = when (region) {
+                  "UA" -> "uk"
+                  "DE" -> "de"
+                  "PL" -> "pl"
+                  "JP" -> "ja"
+                  "BR" -> "pt"
+                  "KZ" -> "ru"
+                  else -> "en"
+              }
+
+              private fun tzForRegion(region: String): String = when (region) {
+                  "UA" -> "Europe/Kyiv"
+                  "GB" -> "Europe/London"
+                  "DE" -> "Europe/Berlin"
+                  "PL" -> "Europe/Warsaw"
+                  "JP" -> "Asia/Tokyo"
+                  "BR" -> "America/Sao_Paulo"
+                  "KZ" -> "Asia/Almaty"
+                  else -> "America/New_York"
+              }
+          }
+          """)
+
           write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt", """
           package com.flvmefrkr.tiktokfeed
 
           import android.annotation.SuppressLint
           import android.graphics.Color
           import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
           import android.webkit.CookieManager
+          import android.webkit.JavascriptInterface
           import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
           import android.webkit.WebSettings
           import android.webkit.WebView
           import android.webkit.WebViewClient
           import androidx.appcompat.app.AppCompatActivity
-          import com.chaquo.python.Python
-          import com.chaquo.python.android.AndroidPlatform
           import java.util.concurrent.Executors
 
           class MainActivity : AppCompatActivity() {
 
               private lateinit var webView: WebView
-              private val executor = Executors.newSingleThreadExecutor()
-              private val mainHandler = Handler(Looper.getMainLooper())
+              private val engine = TikTokGuestEngine()
+              private val ioExecutor = Executors.newCachedThreadPool()
+
+              inner class NativeBridge {
+                  @JavascriptInterface
+                  fun requestFeed(requestId: String, region: String, cursor: Int, count: Int, forceNewSession: Boolean) {
+                      ioExecutor.execute {
+                          val jsonResult = engine.fetchFeed(region, cursor, count, forceNewSession)
+                          runOnUiThread {
+                              val safeJson = jsonResult
+                                  .replace("\\", "\\\\")
+                                  .replace("'", "\\'")
+                                  .replace("\n", "\\n")
+                                  .replace("\r", "")
+                              webView.evaluateJavascript(
+                                  "window.__onNativeFeed('$requestId', '$safeJson');",
+                                  null
+                              )
+                          }
+                      }
+                  }
+              }
 
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -218,8 +623,22 @@ jobs:
                       settings.domStorageEnabled = true
                       settings.mediaPlaybackRequiresUserGesture = false
                       settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                      settings.cacheMode = WebSettings.LOAD_DEFAULT
-                      webViewClient = WebViewClient()
+                      settings.userAgentString = TikTokGuestEngine.USER_AGENT
+
+                      addJavascriptInterface(NativeBridge(), "AndroidNative")
+
+                      webViewClient = object : WebViewClient() {
+                          override fun shouldInterceptRequest(
+                              view: WebView?,
+                              request: WebResourceRequest?
+                          ): WebResourceResponse? {
+                              if (request != null) {
+                                  val intercepted = engine.interceptStream(request)
+                                  if (intercepted != null) return intercepted
+                              }
+                              return super.shouldInterceptRequest(view, request)
+                          }
+                      }
                       webChromeClient = WebChromeClient()
                   }
 
@@ -227,30 +646,8 @@ jobs:
                   CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
                   setContentView(webView)
-                  webView.loadDataWithBaseURL(
-                      null,
-                      \"\"\"
-                      <html><body style="background:#0e1015;color:#9aa3b2;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-                      <div>Запуск локального воркера и гостевой сессии...</div>
-                      </body></html>
-                      \"\"\".trimIndent(),
-                      "text/html",
-                      "UTF-8",
-                      null
-                  )
-
-                  executor.execute {
-                      if (!Python.isStarted()) {
-                          Python.start(AndroidPlatform(this))
-                      }
-                      val py = Python.getInstance()
-                      val module = py.getModule("worker")
-                      module.callAttr("start_server_background", 7860)
-
-                      mainHandler.postDelayed({
-                          webView.loadUrl("http://127.0.0.1:7860/")
-                      }, 1200)
-                  }
+                  val html = assets.open("index.html").bufferedReader().use { it.readText() }
+                  webView.loadDataWithBaseURL("https://local.tt/", html, "text/html", "UTF-8", null)
               }
 
               override fun onBackPressed() {
@@ -263,38 +660,18 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
-                  executor.shutdownNow()
+                  ioExecutor.shutdownNow()
               }
           }
           """)
 
-          write_file("app/src/main/python/worker.py", """
-          import time
-          import json
-          import uuid
-          import threading
-          import requests
-          from flask import Flask, request, jsonify, Response, stream_with_context
-
-          app = Flask(__name__)
-
-          STATE = {
-              "sess": None,
-              "web_id": None,
-              "cookies": {},
-              "pool": [],
-              "seen_ids": set(),
-              "pool_offset": 0,
-              "started": False,
-          }
-
-          HTML_CLIENT = \"\"\"<!DOCTYPE html>
+          write_file("app/src/main/assets/index.html", """
+          <!DOCTYPE html>
           <html lang="ru">
           <head>
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-            <meta name="theme-color" content="#0e1015" />
-            <title>TikTok Guest Feed APK</title>
+            <title>TikTok Guest Feed</title>
             <style>
               :root {
                 --bg: #0e1015;
@@ -339,11 +716,21 @@ jobs:
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                gap: 8px;
+                gap: 6px;
                 margin-bottom: 6px;
               }
-              h1 { margin: 0; font-size: 17px; }
+              h1 { margin: 0; font-size: 16px; }
               .badges { display: flex; gap: 6px; align-items: center; }
+              select.region-sel {
+                background: var(--card-2);
+                color: var(--ok);
+                border: 1px solid var(--border);
+                border-radius: 999px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 700;
+                outline: none;
+              }
               .tag {
                 font-size: 11px;
                 padding: 4px 9px;
@@ -353,9 +740,9 @@ jobs:
                 color: var(--ok);
               }
               .status {
-                font-size: 12.5px;
+                font-size: 12px;
                 color: var(--muted);
-                margin-bottom: 10px;
+                margin-bottom: 9px;
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
@@ -363,9 +750,9 @@ jobs:
               .stage {
                 position: relative;
                 width: 100%;
-                height: 56dvh;
-                max-height: 480px;
-                min-height: 300px;
+                height: 55dvh;
+                max-height: 470px;
+                min-height: 290px;
                 border-radius: 14px;
                 overflow: hidden;
                 background: #07090d;
@@ -384,7 +771,7 @@ jobs:
                 position: absolute;
                 left: 0; right: 0; bottom: 0;
                 padding: 28px 12px 12px;
-                background: linear-gradient(to top, rgba(0,0,0,0.85), rgba(0,0,0,0));
+                background: linear-gradient(to top, rgba(0,0,0,0.86), rgba(0,0,0,0));
                 pointer-events: none;
               }
               .author { font-size: 13px; font-weight: 700; color: var(--ok); margin-bottom: 3px; }
@@ -418,7 +805,7 @@ jobs:
                 background: var(--card-2); color: var(--ok); border: 1px solid var(--border);
               }
               pre {
-                margin: 0; max-height: 165px; overflow: auto;
+                margin: 0; max-height: 155px; overflow: auto;
                 font-size: 11px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; color: #d7dfec;
               }
             </style>
@@ -426,29 +813,39 @@ jobs:
           <body>
             <main class="app" id="appCard">
               <div class="top">
-                <h1>TikTok Guest Feed</h1>
+                <h1>TT Guest Feed</h1>
                 <div class="badges">
+                  <select class="region-sel" id="regionSelect" title="Регион рекомендаций">
+                    <option value="US">🇺🇸 US</option>
+                    <option value="UA">🇺🇦 UA</option>
+                    <option value="GB">🇬🇧 GB</option>
+                    <option value="DE">🇩🇪 DE</option>
+                    <option value="PL">🇵🇱 PL</option>
+                    <option value="KZ">🇰🇿 KZ</option>
+                    <option value="JP">🇯🇵 JP</option>
+                    <option value="BR">🇧🇷 BR</option>
+                  </select>
                   <span class="tag" id="counterTag">0 / 0</span>
                   <span class="tag" id="poolTag">pool: 0</span>
                 </div>
               </div>
-              <div class="status" id="status">Создание гостевой сессии...</div>
+              <div class="status" id="status">Инициализация гостевой сессии...</div>
               <div class="stage" id="stage">
                 <video id="player" playsinline autoplay muted preload="auto"></video>
                 <div class="overlay">
                   <div class="author" id="videoAuthor">@guest</div>
-                  <div class="caption" id="videoTitle">Подгрузка видеоленты...</div>
+                  <div class="caption" id="videoTitle">Получение реальной сессии и ленты...</div>
                 </div>
               </div>
               <div class="controls">
                 <button class="sec" id="btnPrev">↑</button>
                 <button id="btnNext">Следующее / Прыжок ↓</button>
-                <button class="sec" id="btnReload">↻</button>
+                <button class="sec" id="btnReload" title="Новая сессия">↻</button>
                 <button class="sec" id="btnMute">🔇</button>
               </div>
               <div class="logs-box">
                 <div class="logs-head">
-                  <span class="label">Логи сессии и потоков</span>
+                  <span class="label">Логи гостевой сессии и потоков</span>
                   <button class="copy-btn" id="btnCopy">Копировать</button>
                 </div>
                 <pre id="logsView"></pre>
@@ -456,6 +853,7 @@ jobs:
             </main>
             <script>
               const appCard = document.getElementById('appCard');
+              const regionSelect = document.getElementById('regionSelect');
               const statusEl = document.getElementById('status');
               const counterTag = document.getElementById('counterTag');
               const poolTag = document.getElementById('poolTag');
@@ -470,19 +868,23 @@ jobs:
               const logsView = document.getElementById('logsView');
               const btnCopy = document.getElementById('btnCopy');
 
+              const REGION_STORAGE_KEY = 'tt_native_region_v1';
               const logLines = [];
               const seenIds = new Set();
+              const pendingRequests = new Map();
+
               let items = [];
               let idx = 0;
               let cursor = 0;
               let isFetching = false;
               let useProxyMode = true;
+              let reqSeq = 0;
 
               function addLog(msg) {
                 const time = new Date().toISOString().slice(11, 23);
                 logLines.push(`[${time}] ${msg}`);
-                if (logLines.length > 150) logLines.shift();
-                logsView.textContent = logLines.join('\\n');
+                if (logLines.length > 160) logLines.shift();
+                logsView.textContent = logLines.join('\n');
                 logsView.scrollTop = logsView.scrollHeight;
               }
 
@@ -496,8 +898,33 @@ jobs:
                 counterTag.textContent = `${items.length ? idx + 1 : 0} / ${items.length}+`;
               }
 
-              async function fetchMoreBatch(reset = false) {
+              window.__onNativeFeed = function(requestId, rawJson) {
+                const resolver = pendingRequests.get(requestId);
+                if (!resolver) return;
+                pendingRequests.delete(requestId);
+                try {
+                  resolver(JSON.parse(rawJson));
+                } catch (e) {
+                  resolver({ ok: false, err: e.message, items: [] });
+                }
+              };
+
+              function callNativeFeed(region, cursorVal, countVal, forceNewSession) {
+                return new Promise((resolve) => {
+                  const reqId = 'req_' + (++reqSeq);
+                  pendingRequests.set(reqId, resolve);
+                  if (window.AndroidNative && window.AndroidNative.requestFeed) {
+                    window.AndroidNative.requestFeed(reqId, region, cursorVal, countVal, forceNewSession);
+                  } else {
+                    resolve({ ok: false, err: 'AndroidNative bridge недоступен', items: [] });
+                  }
+                });
+              }
+
+              async function fetchMoreBatch(reset = false, forceNewSession = false) {
                 if (isFetching) return;
+                const region = regionSelect.value || 'US';
+
                 if (reset) {
                   items = [];
                   seenIds.clear();
@@ -505,13 +932,22 @@ jobs:
                   cursor = 0;
                   updateCounter();
                 }
+
                 isFetching = true;
-                statusEl.textContent = `Загрузка пачки (cursor=${cursor})...`;
-                addLog(`GET /api/tiktok-guest-feed?cursor=${cursor}`);
+                statusEl.textContent = forceNewSession
+                  ? `Прогрев новой сессии (${region})...`
+                  : `Загрузка пачки [${region}] (cursor=${cursor})...`;
+                addLog(`Запрос ленты: region=${region}, cursor=${cursor}, newSession=${forceNewSession}`);
+
                 try {
-                  const res = await fetch(`/api/tiktok-guest-feed?cursor=${cursor}&count=16`);
-                  const data = await res.json();
+                  const data = await callNativeFeed(region, cursor, 16, forceNewSession);
                   poolTag.textContent = `pool: ${data.pool_size ?? 0}`;
+
+                  if (data.session) {
+                    addLog(`Сессия [${data.session.region}]: web_id=${data.session.web_id}, ttwid=${data.session.has_ttwid}, msToken=${data.session.has_msToken}, cookies=${data.session.cookie_count}`);
+                  }
+                  addLog(`Ответ API: http=${data.http_status}, raw_len=${data.raw_len}, tt_status=${data.tt_status}, live=${data.live_fetched}${data.err ? ', err=' + data.err : ''}`);
+
                   const batch = Array.isArray(data.items) ? data.items : [];
                   let added = 0;
                   for (const it of batch) {
@@ -529,17 +965,18 @@ jobs:
                       added++;
                     }
                   }
+
                   cursor = Number.isFinite(data.next_cursor) ? data.next_cursor : cursor + 16;
-                  addLog(`Пачка: +${added} видео (всего ${items.length})`);
                   updateCounter();
+
                   if (added > 0 && (reset || player.paused || !player.src)) {
                     await playAt(reset ? 0 : idx, false);
                   } else if (!items.length) {
-                    statusEl.textContent = 'Пусто — нажми ↻ для нового прогрева';
+                    statusEl.textContent = `Пусто для ${region} — смени регион или нажми ↻`;
                   }
                 } catch (err) {
                   statusEl.textContent = `Ошибка: ${err.message}`;
-                  addLog(`Fetch error: ${err.message}`);
+                  addLog(`Ошибка JS: ${err.message}`);
                 } finally {
                   isFetching = false;
                 }
@@ -548,20 +985,29 @@ jobs:
               async function playAt(position, doJump = true) {
                 if (doJump) jump();
                 if (!items.length) return;
+
                 idx = Math.max(0, Math.min(position, items.length - 1));
                 updateCounter();
+
                 if (items.length - idx <= 3 && !isFetching) {
-                  fetchMoreBatch(false);
+                  fetchMoreBatch(false, false);
                 }
+
                 const item = items[idx];
                 useProxyMode = true;
                 videoAuthor.textContent = `@${item.author}`;
                 videoTitle.textContent = item.title;
-                statusEl.textContent = `Ролик #${idx + 1} (${item.id})`;
+                statusEl.textContent = `[${regionSelect.value}] Ролик #${idx + 1}`;
+
                 player.src = item.proxy_url || item.url;
                 player.load();
                 addLog(`Play [${idx + 1}/${items.length}] id=${item.id}`);
-                try { await player.play(); } catch (err) { addLog(`Autoplay: ${err.message}`); }
+
+                try {
+                  await player.play();
+                } catch (err) {
+                  addLog(`Autoplay: ${err.message}`);
+                }
               }
 
               player.addEventListener('error', async () => {
@@ -569,24 +1015,30 @@ jobs:
                 if (!item) return;
                 if (useProxyMode && item.url) {
                   useProxyMode = false;
+                  addLog(`Stream-мост вернул ошибку, пробую прямой CDN для ${item.id}`);
                   player.src = item.url;
                   player.load();
                   try { await player.play(); } catch (_) {}
                   return;
                 }
-                addLog(`Ошибка воспроизведения ${item.id}`);
+                addLog(`Ошибка видео ${item.id}`);
                 statusEl.textContent = 'Ошибка ролика — жми «Следующее»';
               });
 
               player.addEventListener('ended', () => nextVideo(true));
 
               async function nextVideo(doJump = true) {
-                if (!items.length) { await fetchMoreBatch(true); return; }
+                if (!items.length) {
+                  await fetchMoreBatch(true, false);
+                  return;
+                }
                 if (idx + 1 < items.length) {
                   await playAt(idx + 1, doJump);
                 } else {
-                  await fetchMoreBatch(false);
-                  if (idx + 1 < items.length) await playAt(idx + 1, doJump);
+                  await fetchMoreBatch(false, false);
+                  if (idx + 1 < items.length) {
+                    await playAt(idx + 1, doJump);
+                  }
                 }
               }
 
@@ -595,20 +1047,36 @@ jobs:
                 await playAt(idx > 0 ? idx - 1 : 0, true);
               }
 
+              regionSelect.addEventListener('change', () => {
+                const reg = regionSelect.value;
+                localStorage.setItem(REGION_STORAGE_KEY, reg);
+                jump();
+                addLog(`Смена региона рекомендаций -> ${reg}`);
+                fetchMoreBatch(true, true);
+              });
+
               btnNext.addEventListener('click', () => nextVideo(true));
               btnPrev.addEventListener('click', () => prevVideo());
-              btnReload.addEventListener('click', () => { jump(); fetchMoreBatch(true); });
+              btnReload.addEventListener('click', () => {
+                jump();
+                fetchMoreBatch(true, true);
+              });
+
               btnMute.addEventListener('click', () => {
                 player.muted = !player.muted;
                 btnMute.textContent = player.muted ? '🔇' : '🔊';
               });
+
               stage.addEventListener('click', () => {
                 if (player.paused) player.play().catch(() => {});
                 else player.pause();
               });
 
               let touchStartY = 0;
-              stage.addEventListener('touchstart', (e) => { touchStartY = e.touches[0].clientY; }, { passive: true });
+              stage.addEventListener('touchstart', (e) => {
+                touchStartY = e.touches[0].clientY;
+              }, { passive: true });
+
               stage.addEventListener('touchend', (e) => {
                 const dy = e.changedTouches[0].clientY - touchStartY;
                 if (Math.abs(dy) > 45) {
@@ -634,232 +1102,15 @@ jobs:
                 setTimeout(() => { btnCopy.textContent = 'Копировать'; }, 1400);
               });
 
-              fetchMoreBatch(true);
+              const savedRegion = localStorage.getItem(REGION_STORAGE_KEY);
+              if (savedRegion) {
+                regionSelect.value = savedRegion;
+              }
+
+              fetchMoreBatch(true, true);
             </script>
           </body>
           </html>
-          \"\"\"
-
-          def create_fresh_session():
-              s = requests.Session()
-              web_id = str(uuid.uuid4().int)[:19]
-              csrf_gen = uuid.uuid4().hex[:32]
-              s.headers.update({
-                  "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-                  "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-                  "Upgrade-Insecure-Requests": "1",
-              })
-              s.cookies.set("tt_csrf_token", csrf_gen, domain=".tiktok.com")
-              s.cookies.set("tt_webid", web_id, domain=".tiktok.com")
-              s.cookies.set("tt_webid_v2", web_id, domain=".tiktok.com")
-              s.cookies.set("cookie_enabled", "true", domain=".tiktok.com")
-              s.cookies.set("tiktok_webapp_theme", "dark", domain=".tiktok.com")
-              try:
-                  s.get("https://www.tiktok.com/explore", timeout=10, allow_redirects=True)
-              except Exception:
-                  pass
-              s.headers.update({
-                  "Accept": "application/json, text/plain, */*",
-                  "Referer": "https://www.tiktok.com/explore",
-                  "Origin": "https://www.tiktok.com",
-              })
-              STATE["sess"] = s
-              STATE["web_id"] = web_id
-              STATE["cookies"] = s.cookies.get_dict()
-              return s, web_id, STATE["cookies"]
-
-          def build_params(web_id: str, region: str, category_type: str, count: int, cursor: int, cookies_dict: dict):
-              p = {
-                  "WebIdLastTime": str(int(time.time())),
-                  "aid": "1988",
-                  "app_language": "en",
-                  "app_name": "tiktok_web",
-                  "browser_language": "en-US",
-                  "browser_name": "Mozilla",
-                  "browser_online": "true",
-                  "browser_platform": "Linux armv8l",
-                  "browser_version": "5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-                  "categoryType": str(category_type),
-                  "channel": "tiktok_web",
-                  "cookie_enabled": "true",
-                  "count": str(count),
-                  "cursor": str(cursor),
-                  "data_collection_enabled": "true",
-                  "device_id": web_id,
-                  "device_platform": "web_pc",
-                  "focus_state": "true",
-                  "from_page": "explore",
-                  "history_len": "2",
-                  "is_fullscreen": "false",
-                  "is_page_visible": "true",
-                  "language": "en",
-                  "odinId": web_id,
-                  "os": "android",
-                  "priority_region": "",
-                  "region": region or "US",
-                  "screen_height": "915",
-                  "screen_width": "412",
-                  "tz_name": "Europe/Kyiv",
-                  "webcast_language": "en",
-              }
-              if cookies_dict.get("msToken"):
-                  p["msToken"] = cookies_dict["msToken"]
-              return p
-
-          def parse_items(payload_text: str):
-              items = []
-              if not payload_text:
-                  return items
-              try:
-                  data = json.loads(payload_text)
-              except Exception:
-                  return items
-              if not isinstance(data, dict):
-                  return items
-              raw_list = data.get("itemList") or data.get("aweme_list") or []
-              if not isinstance(raw_list, list):
-                  return items
-              for idx, entry in enumerate(raw_list, start=1):
-                  if not isinstance(entry, dict):
-                      continue
-                  vid = str(entry.get("id") or entry.get("aweme_id") or f"item_{idx}")
-                  desc = str(entry.get("desc") or entry.get("title") or f"TikTok #{idx}")[:100]
-                  author = (entry.get("author") or {}).get("uniqueId") or (entry.get("author") or {}).get("nickname") or "guest"
-                  video_obj = entry.get("video") or {}
-                  url = ""
-                  play_addr = video_obj.get("playAddr") or video_obj.get("play_addr") or {}
-                  if isinstance(play_addr, str) and play_addr.startswith("http"):
-                      url = play_addr
-                  elif isinstance(play_addr, dict):
-                      for u in (play_addr.get("urlList") or play_addr.get("url_list") or []):
-                          if isinstance(u, str) and u.startswith("http"):
-                              url = u
-                              break
-                  if not url:
-                      for br in (video_obj.get("bitrateInfo") or []):
-                          if isinstance(br, dict):
-                              pa = br.get("PlayAddr") or br.get("play_addr") or {}
-                              for u in (pa.get("UrlList") or pa.get("url_list") or []):
-                                  if isinstance(u, str) and u.startswith("http"):
-                                      url = u
-                                      break
-                          if url:
-                              break
-                  if url:
-                      items.append({
-                          "id": vid,
-                          "author": author,
-                          "title": desc,
-                          "url": url,
-                          "proxy_url": f"/api/stream?u={requests.utils.quote(url, safe='')}",
-                      })
-              return items
-
-          def add_to_pool(new_items):
-              added = 0
-              for it in new_items:
-                  base_id = it["id"]
-                  if base_id not in STATE["seen_ids"]:
-                      STATE["seen_ids"].add(base_id)
-                      STATE["pool"].append(it)
-                      added += 1
-              return added
-
-          def slice_from_pool(count: int, cursor: int):
-              pool = STATE["pool"]
-              if not pool:
-                  return []
-              out = []
-              start = STATE["pool_offset"]
-              for i in range(count):
-                  src = pool[(start + i) % len(pool)]
-                  out.append({**src, "id": f"{src['id']}_p{cursor}_{i}"})
-              STATE["pool_offset"] = (start + count) % len(pool)
-              return out
-
-          @app.route("/")
-          def index():
-              return Response(HTML_CLIENT, mimetype="text/html")
-
-          @app.route("/api/tiktok-guest-feed")
-          def guest_feed():
-              region = request.args.get("region") or "US"
-              if region == "ttp2":
-                  region = "US"
-              start_cat = request.args.get("categoryType") or "110"
-              cursor = int(request.args.get("cursor") or 0)
-              count = int(request.args.get("count") or 16)
-              if STATE["sess"] is None:
-                  create_fresh_session()
-              fetched = []
-              for reg, cat, need_fresh in [(region, start_cat, False), (region, "111", True)]:
-                  if need_fresh or STATE["sess"] is None:
-                      create_fresh_session()
-                  sess = STATE["sess"]
-                  web_id = STATE["web_id"]
-                  cookies_dict = STATE["cookies"]
-                  params = build_params(web_id, reg, cat, count, cursor, cookies_dict)
-                  try:
-                      r = sess.get("https://www.tiktok.com/api/explore/item_list/", params=params, timeout=12)
-                      fetched = parse_items(r.text or "")
-                      if fetched:
-                          break
-                  except Exception:
-                      pass
-              add_to_pool(fetched)
-              items = fetched if fetched else slice_from_pool(count, cursor)
-              next_cursor = cursor + max(len(items), count)
-              return jsonify({
-                  "ok": True,
-                  "region": region,
-                  "cursor": cursor,
-                  "next_cursor": next_cursor,
-                  "has_more": True,
-                  "pool_size": len(STATE["pool"]),
-                  "items": items,
-              })
-
-          @app.route("/api/stream")
-          def stream_video():
-              video_url = (request.args.get("u") or "").strip()
-              if not video_url.startswith("http"):
-                  return ("Bad video url", 400)
-              sess = STATE.get("sess") or requests.Session()
-              headers = {
-                  "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-                  "Referer": "https://www.tiktok.com/",
-                  "Origin": "https://www.tiktok.com",
-                  "Accept": "*/*",
-                  "Range": request.headers.get("Range", "bytes=0-"),
-              }
-              try:
-                  upstream = sess.get(video_url, headers=headers, stream=True, timeout=15, allow_redirects=True)
-              except Exception as e:
-                  return (f"Upstream error: {e}", 502)
-              up_ctype = upstream.headers.get("Content-Type", "")
-              ctype = up_ctype if "video" in up_ctype.lower() else "video/mp4"
-              resp_headers = {
-                  "Content-Type": ctype,
-                  "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
-                  "Access-Control-Allow-Origin": "*",
-              }
-              for h in ("Content-Length", "Content-Range"):
-                  if h in upstream.headers:
-                      resp_headers[h] = upstream.headers[h]
-              return Response(
-                  stream_with_context(upstream.iter_content(chunk_size=65536)),
-                  status=upstream.status_code,
-                  headers=resp_headers,
-              )
-
-          def start_server_background(port=7860):
-              if STATE["started"]:
-                  return
-              STATE["started"] = True
-              def _run():
-                  app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
-              threading.Thread(target=_run, daemon=True).start()
           """)
 
           os.chmod("gradlew", 0o755)
