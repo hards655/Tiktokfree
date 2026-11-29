@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 14
-                  versionName = "3.0"
+                  versionCode = 16
+                  versionName = "3.2"
               }
 
               buildTypes {
@@ -274,9 +274,9 @@ jobs:
                   .cookieJar(cookieJar)
                   .followRedirects(true)
                   .followSslRedirects(true)
-                  .connectTimeout(4, TimeUnit.SECONDS)
-                  .readTimeout(7, TimeUnit.SECONDS)
-                  .callTimeout(11, TimeUnit.SECONDS)
+                  .connectTimeout(3, TimeUnit.SECONDS)
+                  .readTimeout(5, TimeUnit.SECONDS)
+                  .callTimeout(8, TimeUnit.SECONDS)
                   .build()
 
               @Volatile
@@ -476,7 +476,7 @@ jobs:
                           onLog("reg=$reg cat=$cat ошибка: $lastErr")
                       }
 
-                      if (freshItems.size >= 16) break
+                      if (freshItems.size >= 18) break
                   }
 
                   if (freshItems.isNotEmpty()) {
@@ -498,7 +498,8 @@ jobs:
                   )
               }
 
-              fun downloadVideoToCache(item: VideoItem): File? {
+              fun downloadVideoToCache(item: VideoItem, isCancelled: () -> Boolean = { false }): File? {
+                  if (isCancelled()) return null
                   if (!cacheDir.exists()) cacheDir.mkdirs()
                   val safeName = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".mp4"
                   val targetFile = File(cacheDir, safeName)
@@ -510,6 +511,10 @@ jobs:
                   val statuses = ArrayList<String>()
 
                   for ((idx, candidateUrl) in item.urls.withIndex()) {
+                      if (isCancelled()) {
+                          tmpFile.delete()
+                          return null
+                      }
                       try {
                           val req = Request.Builder()
                               .url(candidateUrl)
@@ -536,18 +541,26 @@ jobs:
                                   body.byteStream().use { inp ->
                                       val buf = ByteArray(65536)
                                       while (true) {
+                                          if (isCancelled()) {
+                                              total = -2L
+                                              break
+                                          }
                                           val read = inp.read(buf)
                                           if (read <= 0) break
                                           total += read
                                           if (total > MAX_VIDEO_BYTES) {
                                               statuses.add("#${idx + 1}:too_big")
-                                              tmpFile.delete()
                                               total = -1L
                                               break
                                           }
                                           out.write(buf, 0, read)
                                       }
                                   }
+                              }
+
+                              if (total == -2L) {
+                                  tmpFile.delete()
+                                  return null
                               }
 
                               if (total >= 1024L) {
@@ -567,7 +580,9 @@ jobs:
                       }
                   }
 
-                  onLog("Видео ${item.id}: не скачано [${statuses.joinToString(", ")}]")
+                  if (!isCancelled()) {
+                      onLog("Видео ${item.id}: не скачано [${statuses.joinToString(", ")}]")
+                  }
                   return null
               }
 
@@ -721,9 +736,13 @@ jobs:
 
           class MainActivity : AppCompatActivity() {
 
+              companion object {
+                  private const val TARGET_BATCH_SIZE = 10
+              }
+
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
               private val ioPool = Executors.newCachedThreadPool()
-              private val dlPool = Executors.newFixedThreadPool(4)
+              private val dlPool = Executors.newFixedThreadPool(6)
               private val isFetching = AtomicBoolean(false)
               private val sessionGeneration = AtomicInteger(0)
 
@@ -1017,18 +1036,18 @@ jobs:
                           val chosen = regions[position]
                           if (!userSelectedRegionOnce) {
                               userSelectedRegionOnce = true
-                              loadBatch(reset = true, forceNewSession = true)
+                              loadBatchAsync(reset = true, forceNewSession = true)
                               return
                           }
                           appendLog("Выбран регион $chosen — новая гостевая сессия")
-                          loadBatch(reset = true, forceNewSession = true)
+                          loadBatchAsync(reset = true, forceNewSession = true)
                       }
 
                       override fun onNothingSelected(parent: AdapterView<*>?) {}
                   }
 
                   btnNewSession.setOnClickListener {
-                      loadBatch(reset = true, forceNewSession = true)
+                      loadBatchAsync(reset = true, forceNewSession = true)
                   }
 
                   btnNext.setOnClickListener {
@@ -1055,20 +1074,27 @@ jobs:
 
               private fun maybePrefetchNextBatch(currentPosOneBased: Int) {
                   if (!hasMore || isFetching.get()) return
-                  val posInDecade = if (currentPosOneBased <= 0) 0 else ((currentPosOneBased - 1) % 10) + 1
+                  val posInDecade = if (currentPosOneBased <= 0) 0 else ((currentPosOneBased - 1) % TARGET_BATCH_SIZE) + 1
                   if (posInDecade >= 7) {
-                      appendLog("Автоподгрузка следующей пачки (ролик #$currentPosOneBased)")
-                      loadBatch(reset = false, forceNewSession = false)
+                      appendLog("Фоновая подгрузка следующей пачки до $TARGET_BATCH_SIZE (ролик #$currentPosOneBased)")
+                      loadBatchAsync(reset = false, forceNewSession = false)
                   }
               }
 
-              private fun loadBatch(reset: Boolean, forceNewSession: Boolean) {
-                  if (!isFetching.compareAndSet(false, true)) {
+              private fun loadBatchAsync(reset: Boolean, forceNewSession: Boolean) {
+                  if (reset) {
+                      sessionGeneration.incrementAndGet()
+                      isFetching.set(false)
+                  } else if (!isFetching.compareAndSet(false, true)) {
                       return
                   }
 
+                  val activeGen = sessionGeneration.get()
+                  if (reset) {
+                      isFetching.set(true)
+                  }
+
                   val region = selectedRegion()
-                  val activeGen = if (reset) sessionGeneration.incrementAndGet() else sessionGeneration.get()
 
                   if (reset) {
                       runOnUiThread { videoView.stopPlayback() }
@@ -1078,19 +1104,18 @@ jobs:
                       hasMore = false
                       updateCounter()
                       if (forceNewSession) {
-                          engine.clearVideoCache()
+                          ioPool.execute { engine.clearVideoCache() }
                       }
                   }
 
                   runOnUiThread {
-                      statusView.text = if (reset) {
-                          "Качаю пачку до 10 видео [$region] cursor=$cursor..."
-                      } else {
-                          statusView.text
+                      if (reset) {
+                          statusView.text = "Быстро качаю пачку до $TARGET_BATCH_SIZE видео [$region]..."
                       }
                   }
 
                   ioPool.execute {
+                      val tasks = ArrayList<Future<Pair<VideoItem, File?>>>()
                       try {
                           val batch = engine.fetchFeed(
                               regionInput = region,
@@ -1103,27 +1128,51 @@ jobs:
                           cursor = batch.nextCursor
                           hasMore = batch.hasMore || batch.items.isNotEmpty()
 
-                          val readyItems = ArrayList<VideoItem>(10)
-                          val tasks = ArrayList<Future<Pair<VideoItem, File?>>>()
+                          val readyItems = ArrayList<VideoItem>(TARGET_BATCH_SIZE)
 
                           for (vid in batch.items.take(20)) {
                               if (activeGen != sessionGeneration.get()) return@execute
                               tasks.add(dlPool.submit(Callable {
                                   if (activeGen != sessionGeneration.get()) return@Callable Pair(vid, null)
-                                  Pair(vid, engine.downloadVideoToCache(vid))
+                                  Pair(vid, engine.downloadVideoToCache(vid) { activeGen != sessionGeneration.get() })
                               }))
                           }
 
-                          for (fut in tasks) {
+                          val deadlineMs = System.currentTimeMillis() + 9000L
+                          while (readyItems.size < TARGET_BATCH_SIZE && System.currentTimeMillis() < deadlineMs) {
                               if (activeGen != sessionGeneration.get()) return@execute
-                              if (readyItems.size >= 10) break
-                              try {
-                                  val (vid, file) = fut.get(12, TimeUnit.SECONDS)
-                                  if (file != null && file.exists() && file.length() > 1024L) {
-                                      readyItems.add(vid.copy(localFile = file))
+                              var anyPending = false
+                              for (fut in tasks) {
+                                  if (readyItems.size >= TARGET_BATCH_SIZE) break
+                                  if (activeGen != sessionGeneration.get()) return@execute
+                                  if (fut.isDone) {
+                                      try {
+                                          val (vid, file) = fut.get()
+                                          if (file != null && file.exists() && file.length() > 1024L &&
+                                              readyItems.none { it.id == vid.id }
+                                          ) {
+                                              readyItems.add(vid.copy(localFile = file))
+                                          }
+                                      } catch (_: Exception) {
+                                      }
+                                  } else {
+                                      anyPending = true
+                                      try {
+                                          val (vid, file) = fut.get(180, TimeUnit.MILLISECONDS)
+                                          if (file != null && file.exists() && file.length() > 1024L &&
+                                              readyItems.none { it.id == vid.id }
+                                          ) {
+                                              readyItems.add(vid.copy(localFile = file))
+                                          }
+                                      } catch (_: Exception) {
+                                      }
                                   }
-                              } catch (_: Exception) {
                               }
+                              if (!anyPending) break
+                          }
+
+                          for (fut in tasks) {
+                              if (!fut.isDone) fut.cancel(true)
                           }
 
                           if (activeGen != sessionGeneration.get()) return@execute
@@ -1137,7 +1186,7 @@ jobs:
                                   if (reset || currentIndex < 0) {
                                       playIndex(startAt)
                                   } else {
-                                      appendLog("Подгружена пачка: +${readyItems.size} (всего ${items.size})")
+                                      appendLog("Асинхронная пачка готова: +${readyItems.size} (всего ${items.size})")
                                   }
                               } else if (reset) {
                                   statusView.text = if (batch.err.isNotEmpty()) {
@@ -1148,7 +1197,9 @@ jobs:
                               }
                           }
                       } finally {
-                          isFetching.set(false)
+                          if (activeGen == sessionGeneration.get()) {
+                              isFetching.set(false)
+                          }
                       }
                   }
               }
@@ -1157,7 +1208,8 @@ jobs:
                   if (currentIndex + 1 < items.size) {
                       playIndex(currentIndex + 1)
                   } else if (hasMore) {
-                      loadBatch(reset = false, forceNewSession = false)
+                      statusView.text = "Подгружаю пачку до $TARGET_BATCH_SIZE..."
+                      loadBatchAsync(reset = false, forceNewSession = false)
                   } else {
                       statusView.text = "Новых роликов нет — жми ↻ или смени регион"
                   }
@@ -1169,9 +1221,7 @@ jobs:
                   val localFile = item.localFile
                   if (localFile == null || !localFile.exists() || localFile.length() <= 1024L) {
                       appendLog("Пропуск ${item.id}: файл не готов")
-                      if (index + 1 < items.size) {
-                          playIndex(index + 1)
-                      }
+                      statusView.text = "Файл видео не готов — жми «Следующее ↓»"
                       return
                   }
 
@@ -1190,6 +1240,7 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  sessionGeneration.incrementAndGet()
                   videoView.stopPlayback()
                   dlPool.shutdownNow()
                   ioPool.shutdownNow()
