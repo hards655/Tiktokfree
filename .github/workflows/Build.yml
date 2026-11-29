@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 12
-                  versionName = "2.8"
+                  versionCode = 13
+                  versionName = "2.9"
               }
 
               buildTypes {
@@ -273,9 +273,9 @@ jobs:
                   .cookieJar(cookieJar)
                   .followRedirects(true)
                   .followSslRedirects(true)
-                  .connectTimeout(5, TimeUnit.SECONDS)
-                  .readTimeout(9, TimeUnit.SECONDS)
-                  .callTimeout(14, TimeUnit.SECONDS)
+                  .connectTimeout(4, TimeUnit.SECONDS)
+                  .readTimeout(7, TimeUnit.SECONDS)
+                  .callTimeout(11, TimeUnit.SECONDS)
                   .build()
 
               @Volatile
@@ -475,7 +475,7 @@ jobs:
                           onLog("reg=$reg cat=$cat ошибка: $lastErr")
                       }
 
-                      if (freshItems.size >= 10) break
+                      if (freshItems.size >= 16) break
                   }
 
                   if (freshItems.isNotEmpty()) {
@@ -709,8 +709,10 @@ jobs:
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
-          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Callable
           import java.util.concurrent.Executors
+          import java.util.concurrent.Future
+          import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicInteger
 
@@ -718,9 +720,9 @@ jobs:
 
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
               private val ioPool = Executors.newCachedThreadPool()
+              private val dlPool = Executors.newFixedThreadPool(4)
               private val isFetching = AtomicBoolean(false)
               private val sessionGeneration = AtomicInteger(0)
-              private val prefetchingIds = ConcurrentHashMap.newKeySet<String>()
 
               private lateinit var engine: TikTokGuestEngine
               private lateinit var statusView: TextView
@@ -1048,25 +1050,9 @@ jobs:
                   return if (pos in regions.indices) regions[pos] else "US"
               }
 
-              private fun prefetchAhead(fromIndex: Int, gen: Int) {
-                  val nextIdx = fromIndex + 1
-                  if (nextIdx !in items.indices) return
-                  val target = items[nextIdx]
-                  if (!prefetchingIds.add(target.id)) return
-                  ioPool.execute {
-                      try {
-                          if (gen == sessionGeneration.get()) {
-                              engine.downloadVideoToCache(target)
-                          }
-                      } finally {
-                          prefetchingIds.remove(target.id)
-                      }
-                  }
-              }
-
               private fun loadBatch(reset: Boolean, forceNewSession: Boolean) {
                   if (!isFetching.compareAndSet(false, true)) {
-                      runOnUiThread { statusView.text = "Подожди, идёт подгрузка пачки..." }
+                      runOnUiThread { statusView.text = "Подожди, пачка уже качается..." }
                       return
                   }
 
@@ -1086,11 +1072,7 @@ jobs:
                   }
 
                   runOnUiThread {
-                      statusView.text = if (forceNewSession) {
-                          "Сессия [$region] cursor=$cursor (берём пачку до 10 видео)..."
-                      } else {
-                          "Догрузка пачки [$region] cursor=$cursor..."
-                      }
+                      statusView.text = "Качаю пачку до 10 видео [$region] cursor=$cursor..."
                   }
 
                   ioPool.execute {
@@ -1106,31 +1088,43 @@ jobs:
                           cursor = batch.nextCursor
                           hasMore = batch.hasMore
 
-                          var addedCount = 0
+                          val readyItems = ArrayList<VideoItem>(10)
+                          val tasks = ArrayList<Future<Pair<VideoItem, File?>>>()
 
-                          for (vid in batch.items) {
+                          for (vid in batch.items.take(18)) {
                               if (activeGen != sessionGeneration.get()) return@execute
-                              val file = engine.downloadVideoToCache(vid) ?: continue
-                              if (!file.exists() || file.length() <= 1024L) continue
-
-                              val shouldStartNow = (addedCount == 0 && (reset || currentIndex < 0))
-                              runOnUiThread {
-                                  if (activeGen != sessionGeneration.get()) return@runOnUiThread
-                                  val insertAt = items.size
-                                  items.add(vid)
-                                  updateCounter()
-                                  if (shouldStartNow) {
-                                      playIndex(insertAt)
-                                  } else if (!reset && currentIndex >= 0) {
-                                      statusView.text = "Готово в пачке: ${items.size}"
-                                  }
-                              }
-                              addedCount++
-                              if (addedCount >= 10) break
+                              tasks.add(dlPool.submit(Callable {
+                                  if (activeGen != sessionGeneration.get()) return@Callable Pair(vid, null)
+                                  Pair(vid, engine.downloadVideoToCache(vid))
+                              }))
                           }
 
-                          if (addedCount == 0 && activeGen == sessionGeneration.get()) {
-                              runOnUiThread {
+                          for (fut in tasks) {
+                              if (activeGen != sessionGeneration.get()) return@execute
+                              if (readyItems.size >= 10) break
+                              try {
+                                  val (vid, file) = fut.get(12, TimeUnit.SECONDS)
+                                  if (file != null && file.exists() && file.length() > 1024L) {
+                                      readyItems.add(vid)
+                                  }
+                              } catch (_: Exception) {
+                              }
+                          }
+
+                          if (activeGen != sessionGeneration.get()) return@execute
+
+                          runOnUiThread {
+                              if (activeGen != sessionGeneration.get()) return@runOnUiThread
+                              if (readyItems.isNotEmpty()) {
+                                  val startAt = items.size
+                                  items.addAll(readyItems)
+                                  updateCounter()
+                                  if (reset || currentIndex < 0) {
+                                      playIndex(startAt)
+                                  } else {
+                                      statusView.text = "Готово пачкой: +${readyItems.size} (всего ${items.size})"
+                                  }
+                              } else {
                                   statusView.text = if (batch.err.isNotEmpty()) {
                                       "Ошибка: ${batch.err}"
                                   } else {
@@ -1170,7 +1164,6 @@ jobs:
                       appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
                       videoView.setVideoPath(localFile.absolutePath)
                       videoView.start()
-                      prefetchAhead(index, sessionGeneration.get())
                   } else {
                       appendLog("Файл для ${item.id} не найден в кэше")
                       statusView.text = "Файл видео не найден"
@@ -1180,6 +1173,7 @@ jobs:
               override fun onDestroy() {
                   super.onDestroy()
                   videoView.stopPlayback()
+                  dlPool.shutdownNow()
                   ioPool.shutdownNow()
               }
           }
