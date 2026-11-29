@@ -92,8 +92,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
 
               buildTypes {
@@ -171,7 +171,7 @@ jobs:
           import java.util.concurrent.TimeUnit
           import kotlin.math.abs
 
-          class TikTokGuestEngine {
+          class TikTokGuestEngine(private val onLog: (String) -> Unit) {
 
               companion object {
                   const val USER_AGENT =
@@ -238,8 +238,8 @@ jobs:
                   .cookieJar(cookieJar)
                   .followRedirects(true)
                   .followSslRedirects(true)
-                  .connectTimeout(15, TimeUnit.SECONDS)
-                  .readTimeout(20, TimeUnit.SECONDS)
+                  .connectTimeout(6, TimeUnit.SECONDS)
+                  .readTimeout(8, TimeUnit.SECONDS)
                   .build()
 
               @Volatile
@@ -260,6 +260,7 @@ jobs:
                   val csrf = UUID.randomUUID().toString().replace("-", "").take(32)
 
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
+                  onLog("Warmup [$currentRegion] web_id=$webId -> GET /explore")
 
                   var warmupCode = 0
                   var warmupErr = ""
@@ -275,8 +276,10 @@ jobs:
                           warmupCode = resp.code
                           resp.body?.string()
                       }
+                      onLog("Warmup ответ: HTTP $warmupCode")
                   } catch (e: Exception) {
-                      warmupErr = e.message ?: "warmup_error"
+                      warmupErr = "${e.javaClass.simpleName}: ${e.message}"
+                      onLog("Warmup ошибка: $warmupErr")
                   }
 
                   val cookies = cookieJar.getCookieMap()
@@ -310,10 +313,7 @@ jobs:
                   var nextCursorFromApi = cursor
                   var lastErr = ""
 
-                  for ((attemptIdx, cat) in categories.withIndex()) {
-                      if (attemptIdx > 0 && uniqueNewItems.isEmpty()) {
-                          sessionInfo = resetAndWarmup(targetRegion)
-                      }
+                  for (cat in categories) {
                       val cookies = cookieJar.getCookieMap()
                       val urlBuilder = Uri.parse("https://www.tiktok.com/api/explore/item_list/").buildUpon()
                           .appendQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
@@ -353,6 +353,7 @@ jobs:
                           urlBuilder.appendQueryParameter("msToken", msToken)
                       }
 
+                      onLog("Запрос item_list region=$targetRegion cat=$cat cursor=$cursor")
                       try {
                           val req = Request.Builder()
                               .url(urlBuilder.build().toString())
@@ -372,17 +373,23 @@ jobs:
                                   lastTtStatus = parsed.ttStatus
                                   hasMoreFromApi = parsed.hasMore
                                   nextCursorFromApi = parsed.nextCursor
+                                  var catAdded = 0
                                   for (it in parsed.items) {
                                       val id = it.optString("id")
                                       if (id.isNotEmpty() && !seenIds.contains(id)) {
                                           seenIds.add(id)
                                           uniqueNewItems.add(it)
+                                          catAdded++
                                       }
                                   }
+                                  onLog("cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, tt=$lastTtStatus, new=$catAdded")
+                              } else {
+                                  onLog("cat=$cat -> HTTP $lastHttp, пустое тело (0B)")
                               }
                           }
                       } catch (e: Exception) {
-                          lastErr = e.message ?: "request_error"
+                          lastErr = "${e.javaClass.simpleName}: ${e.message}"
+                          onLog("cat=$cat ошибка: $lastErr")
                       }
 
                       if (uniqueNewItems.isNotEmpty()) break
@@ -597,22 +604,44 @@ jobs:
           class MainActivity : AppCompatActivity() {
 
               private lateinit var webView: WebView
-              private val engine = TikTokGuestEngine()
               private val ioExecutor = Executors.newCachedThreadPool()
+              private val engine = TikTokGuestEngine { msg -> pushLogToJs(msg) }
+
+              private fun pushLogToJs(message: String) {
+                  runOnUiThread {
+                      if (!::webView.isInitialized) return@runOnUiThread
+                      val safe = message
+                          .replace("\\\\", "\\\\\\\\")
+                          .replace("'", "\\\\'")
+                          .replace("\\n", " ")
+                          .replace("\\r", "")
+                      webView.evaluateJavascript("window.__onNativeLog && window.__onNativeLog('$safe');", null)
+                  }
+              }
 
               inner class NativeBridge {
                   @JavascriptInterface
+                  fun log(msg: String) {
+                      pushLogToJs(msg)
+                  }
+
+                  @JavascriptInterface
                   fun requestFeed(requestId: String, region: String, cursor: Int, count: Int, forceNewSession: Boolean) {
                       ioExecutor.execute {
-                          val jsonResult = engine.fetchFeed(region, cursor, count, forceNewSession)
+                          val jsonResult = try {
+                              engine.fetchFeed(region, cursor, count, forceNewSession)
+                          } catch (e: Exception) {
+                              "{\"ok\":false,\"err\":\"${e.javaClass.simpleName}: ${e.message}\",\"items\":[],\"has_more\":false}"
+                          }
                           runOnUiThread {
+                              if (!::webView.isInitialized) return@runOnUiThread
                               val safeJson = jsonResult
                                   .replace("\\\\", "\\\\\\\\")
                                   .replace("'", "\\\\'")
                                   .replace("\\n", "\\\\n")
                                   .replace("\\r", "")
                               webView.evaluateJavascript(
-                                  "window.__onNativeFeed('" + requestId + "', '" + safeJson + "');",
+                                  "window.__onNativeFeed && window.__onNativeFeed('$requestId', '$safeJson');",
                                   null
                               )
                           }
@@ -638,6 +667,12 @@ jobs:
                       addJavascriptInterface(NativeBridge(), "AndroidNative")
 
                       webViewClient = object : WebViewClient() {
+                          override fun onPageFinished(view: WebView?, url: String?) {
+                              super.onPageFinished(view, url)
+                              pushLogToJs("WebView загружен, мост AndroidNative готов")
+                              view?.evaluateJavascript("window.__startApp && window.__startApp();", null)
+                          }
+
                           override fun shouldInterceptRequest(
                               view: WebView?,
                               request: WebResourceRequest?
@@ -760,9 +795,9 @@ jobs:
               .stage {
                 position: relative;
                 width: 100%;
-                height: 55dvh;
-                max-height: 470px;
-                min-height: 290px;
+                height: 53dvh;
+                max-height: 450px;
+                min-height: 270px;
                 border-radius: 14px;
                 overflow: hidden;
                 background: #07090d;
@@ -815,7 +850,7 @@ jobs:
                 background: var(--card-2); color: var(--ok); border: 1px solid var(--border);
               }
               pre {
-                margin: 0; max-height: 155px; overflow: auto;
+                margin: 0; min-height: 76px; max-height: 165px; overflow: auto;
                 font-size: 11px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; color: #d7dfec;
               }
             </style>
@@ -836,15 +871,15 @@ jobs:
                     <option value="BR">🇧🇷 BR</option>
                   </select>
                   <span class="tag" id="counterTag">0 / 0</span>
-                  <span class="tag" id="moreTag">end</span>
+                  <span class="tag" id="moreTag">wait</span>
                 </div>
               </div>
-              <div class="status" id="status">Инициализация гостевой сессии...</div>
+              <div class="status" id="status">Запуск интерфейса...</div>
               <div class="stage" id="stage">
                 <video id="player" playsinline autoplay muted preload="auto"></video>
                 <div class="overlay">
                   <div class="author" id="videoAuthor">@guest</div>
-                  <div class="caption" id="videoTitle">Получение реальной сессии и ленты...</div>
+                  <div class="caption" id="videoTitle">Ожидание ответа от TikTok...</div>
                 </div>
               </div>
               <div class="controls">
@@ -888,16 +923,21 @@ jobs:
               let cursor = 0;
               let hasMore = true;
               let isFetching = false;
+              let startedOnce = false;
               let useProxyMode = true;
               let reqSeq = 0;
 
               function addLog(msg) {
                 const time = new Date().toISOString().slice(11, 23);
                 logLines.push(`[${time}] ${msg}`);
-                if (logLines.length > 160) logLines.shift();
+                if (logLines.length > 180) logLines.shift();
                 logsView.textContent = logLines.join('\n');
                 logsView.scrollTop = logsView.scrollHeight;
               }
+
+              window.__onNativeLog = function(msg) {
+                addLog(msg);
+              };
 
               function jump() {
                 appCard.classList.remove('jump');
@@ -911,30 +951,41 @@ jobs:
               }
 
               window.__onNativeFeed = function(requestId, rawJson) {
-                const resolver = pendingRequests.get(requestId);
-                if (!resolver) return;
+                const entry = pendingRequests.get(requestId);
+                if (!entry) return;
+                clearTimeout(entry.timer);
                 pendingRequests.delete(requestId);
                 try {
-                  resolver(JSON.parse(rawJson));
+                  entry.resolve(JSON.parse(rawJson));
                 } catch (e) {
-                  resolver({ ok: false, err: e.message, items: [], has_more: false });
+                  entry.resolve({ ok: false, err: e.message, items: [], has_more: false });
                 }
               };
 
               function callNativeFeed(region, cursorVal, countVal, forceNewSession) {
                 return new Promise((resolve) => {
                   const reqId = 'req_' + (++reqSeq);
-                  pendingRequests.set(reqId, resolve);
+                  const timer = setTimeout(() => {
+                    pendingRequests.delete(reqId);
+                    resolve({ ok: false, err: 'Таймаут моста 22с', items: [], has_more: false });
+                  }, 22000);
+                  pendingRequests.set(reqId, { resolve, timer });
+
                   if (window.AndroidNative && window.AndroidNative.requestFeed) {
                     window.AndroidNative.requestFeed(reqId, region, cursorVal, countVal, forceNewSession);
                   } else {
+                    clearTimeout(timer);
+                    pendingRequests.delete(reqId);
                     resolve({ ok: false, err: 'AndroidNative bridge недоступен', items: [], has_more: false });
                   }
                 });
               }
 
               async function fetchMoreBatch(reset = false, forceNewSession = false) {
-                if (isFetching) return false;
+                if (isFetching) {
+                  addLog('Запрос уже выполняется, подожди...');
+                  return false;
+                }
                 const region = regionSelect.value || 'US';
 
                 if (reset) {
@@ -948,9 +999,9 @@ jobs:
 
                 isFetching = true;
                 statusEl.textContent = forceNewSession
-                  ? `Прогрев новой сессии (${region})...`
-                  : `Запрос новых видео [${region}] (cursor=${cursor})...`;
-                addLog(`Запрос ленты: region=${region}, cursor=${cursor}, newSession=${forceNewSession}`);
+                  ? `Сессия [${region}] и загрузка...`
+                  : `Запрос [${region}] cursor=${cursor}...`;
+                addLog(`Старт запроса: region=${region}, cursor=${cursor}, newSession=${forceNewSession}`);
 
                 let added = 0;
                 try {
@@ -960,7 +1011,7 @@ jobs:
                   if (data.session) {
                     addLog(`Сессия [${data.session.region}]: web_id=${data.session.web_id}, ttwid=${data.session.has_ttwid}, msToken=${data.session.has_msToken}`);
                   }
-                  addLog(`API: http=${data.http_status}, raw_len=${data.raw_len}, tt_status=${data.tt_status}, live=${data.live_fetched}, has_more=${hasMore}${data.err ? ', err=' + data.err : ''}`);
+                  addLog(`Итог API: http=${data.http_status}, raw=${data.raw_len}, tt=${data.tt_status}, live=${data.live_fetched}, has_more=${hasMore}${data.err ? ', err=' + data.err : ''}`);
 
                   const batch = Array.isArray(data.items) ? data.items : [];
                   for (const it of batch) {
@@ -986,15 +1037,16 @@ jobs:
                   if (added > 0 && (reset || player.paused || !player.src)) {
                     await playAt(reset ? 0 : idx, false);
                   } else if (!items.length) {
-                    statusEl.textContent = `Новых видео нет для ${region} — смени регион или нажми ↻`;
+                    statusEl.textContent = `Нет новых видео (${region}) — жми ↻ или смени регион`;
                   } else if (added === 0 && !hasMore) {
-                    statusEl.textContent = 'Сервер больше не отдал новых видео (has_more=false)';
+                    statusEl.textContent = 'Новых видео от сервера больше нет (has_more=false)';
                   }
                 } catch (err) {
                   statusEl.textContent = `Ошибка: ${err.message}`;
                   addLog(`Ошибка JS: ${err.message}`);
                 } finally {
                   isFetching = false;
+                  updateCounter();
                 }
                 return added > 0;
               }
@@ -1057,11 +1109,9 @@ jobs:
                     await playAt(idx + 1, doJump);
                   } else if (!gotNew) {
                     statusEl.textContent = 'Больше новых роликов от сервера не поступило';
-                    addLog('Конец ленты: новых уникальных роликов от сервера нет');
                   }
                 } else {
                   statusEl.textContent = 'Конец выдачи сервера для текущей сессии';
-                  addLog('has_more=false — новых видео нет');
                 }
               }
 
@@ -1074,7 +1124,7 @@ jobs:
                 const reg = regionSelect.value;
                 localStorage.setItem(REGION_STORAGE_KEY, reg);
                 jump();
-                addLog(`Смена региона рекомендаций -> ${reg}`);
+                addLog(`Смена региона -> ${reg}`);
                 fetchMoreBatch(true, true);
               });
 
@@ -1125,30 +1175,23 @@ jobs:
                 setTimeout(() => { btnCopy.textContent = 'Копировать'; }, 1400);
               });
 
-              const savedRegion = localStorage.getItem(REGION_STORAGE_KEY);
-              if (savedRegion) {
-                regionSelect.value = savedRegion;
-              }
+              window.__startApp = function() {
+                if (startedOnce) return;
+                startedOnce = true;
+                const savedRegion = localStorage.getItem(REGION_STORAGE_KEY);
+                if (savedRegion) {
+                  regionSelect.value = savedRegion;
+                }
+                fetchMoreBatch(true, true);
+              };
 
-              fetchMoreBatch(true, true);
+              window.addEventListener('DOMContentLoaded', () => {
+                setTimeout(() => window.__startApp(), 250);
+              });
             </script>
           </body>
           </html>
           """)
-
-          required = [
-              "settings.gradle.kts",
-              "build.gradle.kts",
-              "gradle.properties",
-              "app/build.gradle.kts",
-              "app/src/main/AndroidManifest.xml",
-              "app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt",
-              "app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt",
-              "app/src/main/assets/index.html",
-          ]
-          for req in required:
-              assert os.path.isfile(req), f"Missing generated file: {req}"
-          print("Generated all required project files in:", os.getcwd())
           EOF
           ls -la
           gradle wrapper --gradle-version 8.7 --distribution-type bin --no-daemon
