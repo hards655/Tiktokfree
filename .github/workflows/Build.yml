@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 21
-                  versionName = "3.7"
+                  versionCode = 23
+                  versionName = "4.0"
               }
 
               buildTypes {
@@ -176,8 +176,13 @@ jobs:
           data class VideoItem(
               val id: String,
               val author: String,
+              val nickname: String,
               val title: String,
               val regionHint: String,
+              val diggCount: Long,
+              val commentCount: Long,
+              val shareCount: Long,
+              val comments: List<Pair<String, String>>,
               val urls: List<String>,
               val localFile: File? = null
           )
@@ -204,9 +209,14 @@ jobs:
                       "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                   const val MAX_VIDEO_BYTES = 35L * 1024L * 1024L
                   const val MIN_VALID_VIDEO_BYTES = 32L * 1024L
-                  const val MAX_CACHE_BYTES = 140L * 1024L * 1024L
+                  const val MAX_CACHE_BYTES = 160L * 1024L * 1024L
                   private val CATEGORIES = listOf("110", "111", "112", "113", "114")
                   private val START_CURSORS = listOf(0, 15, 30, 45, 60)
+                  private val GEO_ENDPOINTS = listOf(
+                      "https://www.tiktok.com/api/explore/item_list/",
+                      "https://www.tiktok.com/api/recommend/item_list/",
+                      "https://m.tiktok.com/api/explore/item_list/"
+                  )
                   private const val TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
               }
 
@@ -214,7 +224,7 @@ jobs:
                   private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
 
                   override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                      val host = url.host.removePrefix("www.")
+                      val host = url.host.removePrefix("www.").removePrefix("m.")
                       val list = store.getOrPut(host) { mutableListOf() }
                       synchronized(list) {
                           for (c in cookies) {
@@ -292,8 +302,8 @@ jobs:
                   .followRedirects(true)
                   .followSslRedirects(true)
                   .connectTimeout(4, TimeUnit.SECONDS)
-                  .readTimeout(7, TimeUnit.SECONDS)
-                  .callTimeout(12, TimeUnit.SECONDS)
+                  .readTimeout(6, TimeUnit.SECONDS)
+                  .callTimeout(10, TimeUnit.SECONDS)
                   .build()
 
               private val videoClient: OkHttpClient = OkHttpClient.Builder()
@@ -414,9 +424,6 @@ jobs:
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
                   onLog("Сессия [$currentRegion] cat=$primaryCategory web_id=$webId -> прогрев /explore")
 
-                  var htmlBody = ""
-                  var headerToken: String? = null
-
                   try {
                       val warmupReq = Request.Builder()
                           .url("https://www.tiktok.com/explore")
@@ -427,12 +434,12 @@ jobs:
                           .build()
 
                       apiClient.newCall(warmupReq).execute().use { resp ->
-                          headerToken = resp.header("x-ms-token")
+                          val headerToken = resp.header("x-ms-token")
                               ?: resp.headers("Set-Cookie")
                                   .firstOrNull { it.startsWith("msToken=") }
                                   ?.substringAfter("msToken=")
                                   ?.substringBefore(";")
-                          htmlBody = resp.body?.string() ?: ""
+                          val htmlBody = resp.body?.string() ?: ""
 
                           val cookies = cookieJar.getCookieMap()
                           val foundToken = cookies["msToken"]
@@ -457,8 +464,14 @@ jobs:
                   }
               }
 
-              private fun buildSignedApiUrl(region: String, categoryType: String, count: Int, cursor: Int): HttpUrl? {
-                  val base = "https://www.tiktok.com/api/explore/item_list/".toHttpUrlOrNull() ?: return null
+              private fun buildSignedEndpointUrl(
+                  endpoint: String,
+                  region: String,
+                  categoryType: String,
+                  count: Int,
+                  cursor: Int
+              ): HttpUrl? {
+                  val base = endpoint.toHttpUrlOrNull() ?: return null
                   val cookies = cookieJar.getCookieMap()
                   val reg = region.uppercase()
                   val msToken = cookies["msToken"]?.takeIf { it.isNotBlank() }
@@ -517,7 +530,7 @@ jobs:
               private fun regionAffinityScore(item: VideoItem, targetRegion: String): Int {
                   val reg = targetRegion.uppercase()
                   if (reg == "US") return 1
-                  val text = "${item.author} ${item.title}".lowercase()
+                  val text = "${item.author} ${item.nickname} ${item.title}".lowercase()
                   var score = 0
                   if (item.regionHint.equals(reg, ignoreCase = true)) score += 5
 
@@ -549,11 +562,11 @@ jobs:
                       createFreshSession(targetRegion)
                   }
 
-                  val combos = listOf(
-                      Pair(targetRegion, primaryCategory),
-                      Pair(targetRegion, if (primaryCategory == "110") "111" else "110"),
-                      Pair(targetRegion, "112")
-                  )
+                  val targets = ArrayList<Triple<String, String, String>>()
+                  targets.add(Triple(GEO_ENDPOINTS[0], targetRegion, primaryCategory))
+                  targets.add(Triple(GEO_ENDPOINTS[0], targetRegion, if (primaryCategory == "110") "111" else "110"))
+                  targets.add(Triple(GEO_ENDPOINTS[1], targetRegion, primaryCategory))
+                  targets.add(Triple(GEO_ENDPOINTS[2], targetRegion, "112"))
 
                   var lastHttp = 0
                   var lastTt = -1
@@ -561,12 +574,14 @@ jobs:
                   var lastErr = ""
                   var nextCursor = cursor
                   var hasMore = false
+                  var parsedTotalCandidates = 0
                   val freshItems = ArrayList<VideoItem>()
 
-                  for ((reg, cat) in combos) {
-                      val url = buildSignedApiUrl(reg, cat, count, cursor) ?: continue
+                  for ((endpoint, reg, cat) in targets) {
+                      val url = buildSignedEndpointUrl(endpoint, reg, cat, count, cursor) ?: continue
                       val xbShort = (url.queryParameter("X-Bogus") ?: "").take(10)
-                      onLog("Запрос item_list reg=$reg cat=$cat cur=$cursor XB=$xbShort...")
+                      val epTag = endpoint.removePrefix("https://").substringBefore("/api/")
+                      onLog("Гео-запрос [$epTag] reg=$reg cat=$cat cur=$cursor XB=$xbShort")
 
                       try {
                           val req = Request.Builder()
@@ -585,6 +600,7 @@ jobs:
 
                               if (body.isNotEmpty()) {
                                   val parsed = parseFeedJson(body, cursor)
+                                  parsedTotalCandidates += parsed.items.size
                                   lastTt = parsed.ttStatus
                                   hasMore = parsed.hasMore
                                   nextCursor = parsed.nextCursor
@@ -596,17 +612,17 @@ jobs:
                                           addedInCombo++
                                       }
                                   }
-                                  onLog("reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, tt=$lastTt, новых=$addedInCombo")
+                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, новых=$addedInCombo")
                               } else {
-                                  onLog("reg=$reg cat=$cat -> HTTP $lastHttp, пустой ответ (0B)")
+                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, 0B")
                               }
                           }
                       } catch (e: Exception) {
                           lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""}"
-                          onLog("reg=$reg cat=$cat ошибка: $lastErr")
+                          onLog("[$epTag] reg=$reg ошибка: $lastErr")
                       }
 
-                      if (freshItems.size >= 20) break
+                      if (freshItems.size >= 24) break
                   }
 
                   if (freshItems.isNotEmpty()) {
@@ -616,6 +632,10 @@ jobs:
                   if (freshItems.isNotEmpty() && nextCursor <= cursor) {
                       nextCursor = cursor + freshItems.size
                   }
+
+                  onLog(
+                      "Итого [$targetRegion]: новых_итого=${freshItems.size} (кандидатов=$parsedTotalCandidates, cur=$cursor -> $nextCursor)"
+                  )
 
                   return FeedBatchResult(
                       items = freshItems,
@@ -747,13 +767,38 @@ jobs:
                           val vid = entry.optString("id", entry.optString("aweme_id", "")).trim()
                           if (vid.isEmpty()) continue
 
-                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(100)
+                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(140)
                           val regionHint = entry.optString("region", entry.optString("locationCreated", "")).trim()
                           val authorObj = entry.optJSONObject("author")
                           val author = authorObj?.optString("uniqueId")
                               ?.takeIf { it.isNotBlank() }
                               ?: authorObj?.optString("nickname")?.takeIf { it.isNotBlank() }
                               ?: "guest"
+                          val nickname = authorObj?.optString("nickname")
+                              ?.takeIf { it.isNotBlank() }
+                              ?: author
+
+                          val statsObj = entry.optJSONObject("stats") ?: entry.optJSONObject("statistics")
+                          val diggCount = statsObj?.optLong("diggCount", statsObj.optLong("digg_count", 0L)) ?: 0L
+                          val commentCount = statsObj?.optLong("commentCount", statsObj.optLong("comment_count", 0L)) ?: 0L
+                          val shareCount = statsObj?.optLong("shareCount", statsObj.optLong("share_count", 0L)) ?: 0L
+
+                          val comments = ArrayList<Pair<String, String>>()
+                          val commentArr = entry.optJSONArray("comments")
+                          if (commentArr != null) {
+                              for (c in 0 until commentArr.length()) {
+                                  val cObj = commentArr.optJSONObject(c) ?: continue
+                                  val cUser = cObj.optJSONObject("user")?.optString("uniqueId")
+                                      ?: cObj.optString("author", "viewer")
+                                  val cText = cObj.optString("text", "")
+                                  if (cText.isNotBlank()) {
+                                      comments.add(Pair(cUser.ifBlank { "viewer" }, cText))
+                                  }
+                              }
+                          }
+                          if (comments.isEmpty()) {
+                              comments.add(Pair("@tt_guest", "Гостевой поток без авторизации — напиши первый комментарий."))
+                          }
 
                           val videoObj = entry.optJSONObject("video") ?: continue
                           val collected = LinkedHashSet<String>()
@@ -770,7 +815,21 @@ jobs:
                           }
 
                           if (collected.isNotEmpty()) {
-                              out.add(VideoItem(vid, author, desc, regionHint, collected.toList(), null))
+                              out.add(
+                                  VideoItem(
+                                      id = vid,
+                                      author = author,
+                                      nickname = nickname,
+                                      title = desc,
+                                      regionHint = regionHint,
+                                      diggCount = diggCount,
+                                      commentCount = commentCount,
+                                      shareCount = shareCount,
+                                      comments = comments,
+                                      urls = collected.toList(),
+                                      localFile = null
+                                  )
+                              )
                           }
                       }
                   } catch (_: Exception) {
@@ -834,22 +893,28 @@ jobs:
           cat << 'EOF' > app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt
           package com.flvmefrkr.tiktokfeed
 
+          import android.annotation.SuppressLint
           import android.content.ClipData
           import android.content.ClipboardManager
           import android.content.Context
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.media.PlaybackParams
+          import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
           import android.text.method.ScrollingMovementMethod
+          import android.view.GestureDetector
           import android.view.Gravity
+          import android.view.MotionEvent
           import android.view.View
           import android.view.ViewGroup
           import android.widget.AdapterView
           import android.widget.ArrayAdapter
           import android.widget.Button
+          import android.widget.EditText
           import android.widget.FrameLayout
           import android.widget.LinearLayout
           import android.widget.ScrollView
@@ -865,15 +930,15 @@ jobs:
           import java.util.concurrent.Callable
           import java.util.concurrent.Executors
           import java.util.concurrent.Future
-          import java.util.concurrent.TimeUnit
           import java.util.concurrent.atomic.AtomicBoolean
           import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.math.abs
 
           class MainActivity : AppCompatActivity() {
 
               companion object {
                   private const val TARGET_BATCH_SIZE = 10
-                  private const val PREPARE_TIMEOUT_MS = 6000L
+                  private const val PREPARE_TIMEOUT_MS = 6500L
               }
 
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
@@ -884,19 +949,29 @@ jobs:
               private val mainHandler = Handler(Looper.getMainLooper())
 
               private lateinit var engine: TikTokGuestEngine
+              private lateinit var rootStage: FrameLayout
               private lateinit var statusView: TextView
               private lateinit var counterView: TextView
               private lateinit var regionSpinner: Spinner
               private lateinit var videoView: VideoView
+              private lateinit var gestureHudView: TextView
               private lateinit var authorView: TextView
               private lateinit var titleView: TextView
-              private lateinit var logsView: TextView
-              private lateinit var btnPrev: Button
-              private lateinit var btnNext: Button
-              private lateinit var btnNewSession: Button
-              private lateinit var btnCopyLogs: Button
+
+              private lateinit var profileCircleBtn: TextView
+              private lateinit var commentsBtn: Button
+              private lateinit var logsBtn: Button
+
+              private lateinit var sideDrawer: LinearLayout
+              private lateinit var drawerTitle: TextView
+              private lateinit var drawerBody: TextView
+              private lateinit var commentInputRow: LinearLayout
+              private lateinit var commentEditText: EditText
+              private lateinit var commentSendBtn: Button
+              private lateinit var drawerCopyBtn: Button
 
               private val items = ArrayList<VideoItem>()
+              private val customCommentsByVideo = HashMap<String, MutableList<Pair<String, String>>>()
               private val knownIds = HashSet<String>()
               private val failedIds = HashSet<String>()
               private var currentIndex = -1
@@ -907,6 +982,28 @@ jobs:
               private var prepareTimeoutRunnable: Runnable? = null
               @Volatile private var isSwitchingSession = false
               private val logBuilder = StringBuilder()
+
+              private var activeDrawerMode = "NONE" // NONE, PROFILE, COMMENTS, LOGS
+              private var isFastForwardHolding = false
+              private var isRewindingHolding = false
+
+              private val rewindRunnable = object : Runnable {
+                  override fun run() {
+                      if (!isRewindingHolding) return
+                      runCatching {
+                          val cur = videoView.currentPosition
+                          val nextPos = (cur - 350).coerceAtLeast(0)
+                          videoView.seekTo(nextPos)
+                          if (nextPos == 0) {
+                              val prevIdx = if (currentIndex > 0) currentIndex - 1 else items.lastIndex
+                              if (prevIdx in items.indices && prevIdx != currentIndex) {
+                                  playIndex(prevIdx)
+                              }
+                          }
+                      }
+                      mainHandler.postDelayed(this, 90L)
+                  }
+              }
 
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -920,17 +1017,170 @@ jobs:
                   }
               }
 
+              private fun circleBg(colorHex: String, strokeHex: String): GradientDrawable {
+                  return GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.parseColor(colorHex))
+                      setStroke(dp(2), Color.parseColor(strokeHex))
+                  }
+              }
+
               private fun appendLog(line: String) {
                   val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
                   runOnUiThread {
-                      if (!::logsView.isInitialized) return@runOnUiThread
+                      if (!::drawerBody.isInitialized) return@runOnUiThread
                       logBuilder.append("[").append(ts).append("] ").append(line).append("\n")
                       val currentText = logBuilder.toString()
-                      if (currentText.length > 18000) {
-                          logBuilder.delete(0, currentText.length - 14000)
+                      if (currentText.length > 22000) {
+                          logBuilder.delete(0, currentText.length - 16000)
                       }
-                      logsView.text = logBuilder.toString()
+                      if (activeDrawerMode == "LOGS") {
+                          drawerBody.text = logBuilder.toString()
+                      }
                   }
+              }
+
+              private fun formatCount(n: Long): String = when {
+                  n >= 1_000_000L -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
+                  n >= 1_000L -> String.format(Locale.US, "%.1fK", n / 1_000.0)
+                  else -> n.toString()
+              }
+
+              private fun showHud(text: String, durationMs: Long = 900L) {
+                  gestureHudView.text = text
+                  gestureHudView.visibility = View.VISIBLE
+                  gestureHudView.removeCallbacks(hideHudRunnable)
+                  if (durationMs > 0L) {
+                      gestureHudView.postDelayed(hideHudRunnable, durationMs)
+                  }
+              }
+
+              private val hideHudRunnable = Runnable {
+                  if (!isFastForwardHolding && !isRewindingHolding) {
+                      gestureHudView.visibility = View.GONE
+                  }
+              }
+
+              private fun stopHoldingModes() {
+                  if (isFastForwardHolding) {
+                      isFastForwardHolding = false
+                      runCatching {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                              videoView.setOnPreparedListener { mp ->
+                                  mp.isLooping = false
+                                  mp.start()
+                              }
+                              val mpField = VideoView::class.java.getDeclaredField("mMediaPlayer")
+                              mpField.isAccessible = true
+                              val mp = mpField.get(videoView) as? android.media.MediaPlayer
+                              mp?.playbackParams = PlaybackParams().apply { speed = 1.0f }
+                          }
+                      }
+                  }
+                  if (isRewindingHolding) {
+                      isRewindingHolding = false
+                      mainHandler.removeCallbacks(rewindRunnable)
+                      runCatching { videoView.start() }
+                  }
+                  gestureHudView.visibility = View.GONE
+              }
+
+              private fun setPlaybackSpeed2x() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      runCatching {
+                          val mpField = VideoView::class.java.getDeclaredField("mMediaPlayer")
+                          mpField.isAccessible = true
+                          val mp = mpField.get(videoView) as? android.media.MediaPlayer
+                          if (mp != null) {
+                              mp.playbackParams = PlaybackParams().apply { speed = 2.0f }
+                              isFastForwardHolding = true
+                              showHud("2x ▶▶", 0L)
+                          }
+                      }
+                  }
+              }
+
+              private fun startReverseHold() {
+                  isRewindingHolding = true
+                  runCatching { videoView.pause() }
+                  showHud("◀ РЕВЕРС", 0L)
+                  mainHandler.removeCallbacks(rewindRunnable)
+                  mainHandler.post(rewindRunnable)
+              }
+
+              private fun seekBySeconds(deltaSec: Int) {
+                  runCatching {
+                      val dur = videoView.duration
+                      val cur = videoView.currentPosition
+                      val target = if (dur > 0) {
+                          (cur + deltaSec * 1000).coerceIn(0, (dur - 200).coerceAtLeast(0))
+                      } else {
+                          (cur + deltaSec * 1000).coerceAtLeast(0)
+                      }
+                      videoView.seekTo(target)
+                      showHud(if (deltaSec > 0) "+${deltaSec}с ▶" else "◀ ${deltaSec}с", 750L)
+                  }
+              }
+
+              private fun openDrawer(mode: String) {
+                  val item = items.getOrNull(currentIndex)
+                  if (activeDrawerMode == mode && sideDrawer.visibility == View.VISIBLE) {
+                      closeDrawer()
+                      return
+                  }
+                  activeDrawerMode = mode
+                  sideDrawer.visibility = View.VISIBLE
+
+                  when (mode) {
+                      "PROFILE" -> {
+                          drawerTitle.text = "Профиль автора"
+                          commentInputRow.visibility = View.GONE
+                          drawerCopyBtn.visibility = View.GONE
+                          if (item != null) {
+                              drawerBody.text = buildString {
+                                  append("Ник: ${item.nickname}\n")
+                                  append("Username: @${item.author}\n")
+                                  append("Регион: ${item.regionHint.ifBlank { selectedRegion() }}\n")
+                                  append("ID видео: ${item.id}\n\n")
+                                  append("Лайки: ${formatCount(item.diggCount)}\n")
+                                  append("Комментарии: ${formatCount(item.commentCount)}\n")
+                                  append("Репосты: ${formatCount(item.shareCount)}\n\n")
+                                  append("Описание:\n${item.title}")
+                              }
+                          } else {
+                              drawerBody.text = "Нет активного видео."
+                          }
+                      }
+                      "COMMENTS" -> {
+                          drawerTitle.text = "Комментарии"
+                          commentInputRow.visibility = View.VISIBLE
+                          drawerCopyBtn.visibility = View.GONE
+                          refreshCommentsText(item)
+                      }
+                      "LOGS" -> {
+                          drawerTitle.text = "Логи сессии"
+                          commentInputRow.visibility = View.GONE
+                          drawerCopyBtn.visibility = View.VISIBLE
+                          drawerBody.text = logBuilder.toString()
+                      }
+                  }
+              }
+
+              private fun refreshCommentsText(item: VideoItem?) {
+                  if (item == null) {
+                      drawerBody.text = "Комментарии недоступны без видео."
+                      return
+                  }
+                  val list = ArrayList<Pair<String, String>>()
+                  list.addAll(item.comments)
+                  customCommentsByVideo[item.id]?.let { list.addAll(it) }
+                  commentsBtn.text = "💬 ${formatCount(item.commentCount + (customCommentsByVideo[item.id]?.size ?: 0))}"
+                  drawerBody.text = list.joinToString("\n\n") { (user, text) -> "$user: $text" }
+              }
+
+              private fun closeDrawer() {
+                  activeDrawerMode = "NONE"
+                  sideDrawer.visibility = View.GONE
               }
 
               private fun resolveFileForItem(index: Int): File? {
@@ -961,12 +1211,12 @@ jobs:
                       if (active?.id != item.id) return@Runnable
                       failedIds.add(item.id)
                       consecutivePlayerErrors++
-                      appendLog("Таймаут VideoView (6с) на id=${item.id} — авто-пропуск")
+                      appendLog("Таймаут VideoView (6.5с) на id=${item.id} — авто-пропуск")
                       runCatching { videoView.stopPlayback() }
                       if (consecutivePlayerErrors < 4) {
                           playNext()
                       } else {
-                          statusView.text = "Ролики долго готовятся — жми «Следующее ↓» или ↻"
+                          statusView.text = "Долго грузится — свайпни или нажми ↻"
                       }
                   }
                   prepareTimeoutRunnable = r
@@ -978,82 +1228,21 @@ jobs:
                   counterView.text = "$pos / ${items.size}"
               }
 
+              @SuppressLint("ClickableViewAccessibility")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  window.statusBarColor = Color.parseColor("#0e1015")
-                  window.navigationBarColor = Color.parseColor("#0e1015")
+                  window.statusBarColor = Color.parseColor("#080a0e")
+                  window.navigationBarColor = Color.parseColor("#080a0e")
 
                   val videoCacheDir = File(cacheDir, "tt_videos")
                   engine = TikTokGuestEngine(videoCacheDir) { msg -> appendLog(msg) }
 
-                  val rootScroll = ScrollView(this).apply {
-                      setBackgroundColor(Color.parseColor("#0e1015"))
-                      isFillViewport = true
-                      setPadding(dp(12), dp(14), dp(12), dp(16))
-                  }
-
-                  val mainCard = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      background = cardBg("#171a22", 18, "#2b3140")
-                      setPadding(dp(12), dp(12), dp(12), dp(12))
-                  }
-
-                  val topBar = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                  }
-
-                  val titleApp = TextView(this).apply {
-                      text = "TT Guest Native"
-                      textSize = 17f
-                      setTypeface(typeface, Typeface.BOLD)
-                      setTextColor(Color.parseColor("#f4f6fa"))
-                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                  }
-
-                  regionSpinner = Spinner(this).apply {
-                      adapter = ArrayAdapter(
-                          this@MainActivity,
-                          android.R.layout.simple_spinner_dropdown_item,
-                          regions
-                      )
-                      background = cardBg("#212633", 14, "#2b3140")
-                      setPadding(dp(8), dp(2), dp(8), dp(2))
-                  }
-
-                  counterView = TextView(this).apply {
-                      text = "0 / 0"
-                      textSize = 12f
-                      setTypeface(typeface, Typeface.BOLD)
-                      setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#212633", 14, "#2b3140")
-                      setPadding(dp(10), dp(6), dp(10), dp(6))
-                      val lp = LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT
-                      )
-                      lp.leftMargin = dp(6)
-                      layoutParams = lp
-                  }
-
-                  topBar.addView(titleApp)
-                  topBar.addView(regionSpinner)
-                  topBar.addView(counterView)
-
-                  statusView = TextView(this).apply {
-                      text = "Инициализация нативной сессии..."
-                      textSize = 12f
-                      setTextColor(Color.parseColor("#9aa3b2"))
-                      setPadding(0, dp(6), 0, dp(8))
-                  }
-
-                  val playerBox = FrameLayout(this).apply {
-                      background = cardBg("#07090d", 14, "#2b3140")
-                      clipToOutline = true
-                      layoutParams = LinearLayout.LayoutParams(
+                  rootStage = FrameLayout(this).apply {
+                      setBackgroundColor(Color.parseColor("#080a0e"))
+                      layoutParams = ViewGroup.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
-                          dp(340)
+                          ViewGroup.LayoutParams.MATCH_PARENT
                       )
                   }
 
@@ -1065,10 +1254,149 @@ jobs:
                       )
                   }
 
-                  val overlayBox = LinearLayout(this).apply {
+                  val touchSurface = View(this).apply {
+                      setBackgroundColor(Color.TRANSPARENT)
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  }
+
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(Color.parseColor("#88080a0e"))
+                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP
+                      )
+                  }
+
+                  val brandLabel = TextView(this).apply {
+                      text = "TT Feed"
+                      textSize = 16f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                  }
+
+                  regionSpinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          regions
+                      )
+                      background = cardBg("#1c212b", 12, "#2f3747")
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(8)
+                      layoutParams = lp
+                  }
+
+                  statusView = TextView(this).apply {
+                      text = "Старт..."
+                      textSize = 11.5f
+                      setTextColor(Color.parseColor("#cbd5e1"))
+                      maxLines = 1
+                      val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      lp.leftMargin = dp(8)
+                      lp.rightMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  counterView = TextView(this).apply {
+                      text = "0 / 0"
+                      textSize = 12f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#1c212b", 12, "#2f3747")
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                  }
+
+                  topBar.addView(brandLabel)
+                  topBar.addView(regionSpinner)
+                  topBar.addView(statusView)
+                  topBar.addView(counterView)
+
+                  gestureHudView = TextView(this).apply {
+                      visibility = View.GONE
+                      textSize = 16f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#cc11151d", 14, "#25f4ee")
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.CENTER
+                      )
+                  }
+
+                  val rightRail = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#aa07090d"))
-                      setPadding(dp(12), dp(8), dp(12), dp(10))
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      val lp = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.END or Gravity.BOTTOM
+                      )
+                      lp.rightMargin = dp(10)
+                      lp.bottomMargin = dp(115)
+                      layoutParams = lp
+                  }
+
+                  profileCircleBtn = TextView(this).apply {
+                      text = "TT"
+                      textSize = 15f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                      background = circleBg("#fe2c55", "#ffffff")
+                      layoutParams = LinearLayout.LayoutParams(dp(50), dp(50))
+                      setOnClickListener { openDrawer("PROFILE") }
+                  }
+
+                  commentsBtn = Button(this).apply {
+                      text = "💬 0"
+                      textSize = 12f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(56), dp(44))
+                      lp.topMargin = dp(14)
+                      layoutParams = lp
+                      setOnClickListener { openDrawer("COMMENTS") }
+                  }
+
+                  logsBtn = Button(this).apply {
+                      text = "Логи"
+                      textSize = 11.5f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(56), dp(40))
+                      lp.topMargin = dp(10)
+                      layoutParams = lp
+                      setOnClickListener { openDrawer("LOGS") }
+                  }
+
+                  rightRail.addView(profileCircleBtn)
+                  rightRail.addView(commentsBtn)
+                  rightRail.addView(logsBtn)
+
+                  val bottomCaption = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#99080a0e"))
+                      setPadding(dp(14), dp(10), dp(74), dp(14))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1078,125 +1406,219 @@ jobs:
 
                   authorView = TextView(this).apply {
                       text = "@guest"
-                      textSize = 13f
+                      textSize = 14f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
                   }
 
                   titleView = TextView(this).apply {
-                      text = "Ожидание потока TikTok..."
+                      text = "Свайп вверх/вниз • 2x тап ±5с • удержание право 2x / лево реверс"
                       textSize = 12.5f
-                      setTextColor(Color.parseColor("#f3f5fa"))
-                      maxLines = 2
-                  }
-
-                  overlayBox.addView(authorView)
-                  overlayBox.addView(titleView)
-                  playerBox.addView(videoView)
-                  playerBox.addView(overlayBox)
-
-                  val controlsRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      val lp = LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT
-                      )
-                      lp.topMargin = dp(10)
-                      layoutParams = lp
-                  }
-
-                  btnPrev = Button(this).apply {
-                      text = "↑"
-                      textSize = 14f
-                      setTextColor(Color.parseColor("#f4f6fa"))
-                      background = cardBg("#212633", 12, "#2b3140")
-                      layoutParams = LinearLayout.LayoutParams(dp(52), dp(46))
-                  }
-
-                  btnNext = Button(this).apply {
-                      text = "Следующее ↓"
-                      textSize = 14f
-                      setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#fe2c55", 12)
-                      val lp = LinearLayout.LayoutParams(0, dp(46), 1f)
-                      lp.leftMargin = dp(7)
-                      lp.rightMargin = dp(7)
-                      layoutParams = lp
-                  }
-
-                  btnNewSession = Button(this).apply {
-                      text = "↻"
-                      textSize = 15f
-                      setTextColor(Color.parseColor("#f4f6fa"))
-                      background = cardBg("#212633", 12, "#2b3140")
-                      layoutParams = LinearLayout.LayoutParams(dp(52), dp(46))
-                  }
-
-                  controlsRow.addView(btnPrev)
-                  controlsRow.addView(btnNext)
-                  controlsRow.addView(btnNewSession)
-
-                  val logsCard = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      background = cardBg("#10131a", 12, "#2b3140")
-                      setPadding(dp(10), dp(10), dp(10), dp(10))
+                      maxLines = 2
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
                       )
-                      lp.topMargin = dp(10)
+                      lp.topMargin = dp(3)
                       layoutParams = lp
                   }
 
-                  val logsHeader = LinearLayout(this).apply {
+                  bottomCaption.addView(authorView)
+                  bottomCaption.addView(titleView)
+
+                  sideDrawer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                      background = cardBg("#f212161f", 16, "#25f4ee")
+                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                      val lp = FrameLayout.LayoutParams(
+                          dp(275),
+                          dp(430),
+                          Gravity.END or Gravity.CENTER_VERTICAL
+                      )
+                      lp.rightMargin = dp(8)
+                      layoutParams = lp
+                  }
+
+                  val drawerHeader = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                   }
 
-                  val logsLabel = TextView(this).apply {
-                      text = "ЛОГИ НАТИВНОЙ СЕССИИ"
-                      textSize = 11f
-                      setTextColor(Color.parseColor("#9aa3b2"))
+                  drawerTitle = TextView(this).apply {
+                      text = "Панель"
+                      textSize = 14f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
                       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   }
 
-                  btnCopyLogs = Button(this).apply {
+                  drawerCopyBtn = Button(this).apply {
                       text = "Копировать"
                       textSize = 11f
+                      visibility = View.GONE
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#212633", 8, "#2b3140")
-                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      background = cardBg("#222836", 8, "#333c4f")
                       minHeight = 0
                       minimumHeight = 0
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.rightMargin = dp(6)
+                      layoutParams = lp
+                      setOnClickListener {
+                          val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cm.setPrimaryClip(ClipData.newPlainText("tt_logs", logBuilder.toString()))
+                          Toast.makeText(this@MainActivity, "Логи скопированы", Toast.LENGTH_SHORT).show()
+                      }
                   }
 
-                  logsHeader.addView(logsLabel)
-                  logsHeader.addView(btnCopyLogs)
+                  val drawerCloseBtn = Button(this).apply {
+                      text = "✕"
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#2b3242", 8)
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(4), dp(8), dp(4))
+                      setOnClickListener { closeDrawer() }
+                  }
 
-                  logsView = TextView(this).apply {
-                      textSize = 11f
-                      setTextColor(Color.parseColor("#d7dfec"))
+                  drawerHeader.addView(drawerTitle)
+                  drawerHeader.addView(drawerCopyBtn)
+                  drawerHeader.addView(drawerCloseBtn)
+
+                  drawerBody = TextView(this).apply {
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#e2e8f0"))
                       movementMethod = ScrollingMovementMethod()
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
-                          dp(150)
+                          0,
+                          1f
                       )
-                      lp.topMargin = dp(6)
+                      lp.topMargin = dp(8)
                       layoutParams = lp
                   }
 
-                  logsCard.addView(logsHeader)
-                  logsCard.addView(logsView)
+                  commentInputRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      visibility = View.GONE
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(8)
+                      layoutParams = lp
+                  }
 
-                  mainCard.addView(topBar)
-                  mainCard.addView(statusView)
-                  mainCard.addView(playerBox)
-                  mainCard.addView(controlsRow)
-                  mainCard.addView(logsCard)
+                  commentEditText = EditText(this).apply {
+                      hint = "Комментарий..."
+                      setHintTextColor(Color.parseColor("#94a3b8"))
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#1d2330", 10, "#334155")
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
 
-                  rootScroll.addView(mainCard)
-                  setContentView(rootScroll)
+                  commentSendBtn = Button(this).apply {
+                      text = "➤"
+                      textSize = 13f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#fe2c55", 10)
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(6)
+                      layoutParams = lp
+                      setOnClickListener {
+                          val txt = commentEditText.text.toString().trim()
+                          val curItem = items.getOrNull(currentIndex)
+                          if (txt.isNotEmpty() && curItem != null) {
+                              val bucket = customCommentsByVideo.getOrPut(curItem.id) { mutableListOf() }
+                              bucket.add(Pair("@you", txt))
+                              commentEditText.setText("")
+                              refreshCommentsText(curItem)
+                          }
+                      }
+                  }
+
+                  commentInputRow.addView(commentEditText)
+                  commentInputRow.addView(commentSendBtn)
+
+                  sideDrawer.addView(drawerHeader)
+                  sideDrawer.addView(drawerBody)
+                  sideDrawer.addView(commentInputRow)
+
+                  rootStage.addView(videoView)
+                  rootStage.addView(touchSurface)
+                  rootStage.addView(gestureHudView)
+                  rootStage.addView(topBar)
+                  rootStage.addView(rightRail)
+                  rootStage.addView(bottomCaption)
+                  rootStage.addView(sideDrawer)
+                  setContentView(rootStage)
+
+                  val gestureDetector = GestureDetector(
+                      this,
+                      object : GestureDetector.SimpleOnGestureListener() {
+                          override fun onDoubleTap(e: MotionEvent): Boolean {
+                              val midX = touchSurface.width / 2f
+                              if (e.x < midX) {
+                                  seekBySeconds(-5)
+                              } else {
+                                  seekBySeconds(5)
+                              }
+                              return true
+                          }
+
+                          override fun onLongPress(e: MotionEvent) {
+                              val midX = touchSurface.width / 2f
+                              if (e.x >= midX) {
+                                  setPlaybackSpeed2x()
+                              } else {
+                                  startReverseHold()
+                              }
+                          }
+
+                          override fun onFling(
+                              e1: MotionEvent?,
+                              e2: MotionEvent,
+                              velocityX: Float,
+                              velocityY: Float
+                          ): Boolean {
+                              if (e1 == null) return false
+                              val dy = e2.y - e1.y
+                              val dx = e2.x - e1.x
+                              if (abs(dy) > dp(65) && abs(dy) > abs(dx)) {
+                                  if (dy < 0) {
+                                      playNext()
+                                  } else if (currentIndex > 0) {
+                                      playIndex(currentIndex - 1)
+                                  }
+                                  return true
+                              }
+                              return false
+                          }
+                      }
+                  )
+
+                  touchSurface.setOnTouchListener { _, event ->
+                      gestureDetector.onTouchEvent(event)
+                      if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                          stopHoldingModes()
+                      }
+                      true
+                  }
 
                   videoView.setOnPreparedListener { mp ->
                       cancelPrepareTimeout()
@@ -1207,11 +1629,13 @@ jobs:
 
                   videoView.setOnCompletionListener {
                       cancelPrepareTimeout()
+                      stopHoldingModes()
                       playNext()
                   }
 
                   videoView.setOnErrorListener { _, what, extra ->
                       cancelPrepareTimeout()
+                      stopHoldingModes()
                       if (isSwitchingSession || isFinishing) return@setOnErrorListener true
                       val badItem = items.getOrNull(currentIndex) ?: return@setOnErrorListener true
                       failedIds.add(badItem.id)
@@ -1220,7 +1644,7 @@ jobs:
                       if (consecutivePlayerErrors < 4 && currentIndex + 1 < items.size) {
                           playIndex(currentIndex + 1)
                       } else {
-                          statusView.text = "Ошибка плеера — жми «Следующее ↓» или ↻"
+                          statusView.text = "Ошибка плеера — свайпни или ↻"
                       }
                       true
                   }
@@ -1233,31 +1657,11 @@ jobs:
                               loadBatchAsync(reset = true, forceNewSession = true)
                               return
                           }
-                          appendLog("Регион $chosen (гео в гостевом API зависит от IP/VPN)")
+                          appendLog("Переключение гео-эндпоинтов -> $chosen")
                           loadBatchAsync(reset = true, forceNewSession = true)
                       }
 
                       override fun onNothingSelected(parent: AdapterView<*>?) {}
-                  }
-
-                  btnNewSession.setOnClickListener {
-                      loadBatchAsync(reset = true, forceNewSession = true)
-                  }
-
-                  btnNext.setOnClickListener {
-                      playNext()
-                  }
-
-                  btnPrev.setOnClickListener {
-                      if (currentIndex > 0) {
-                          playIndex(currentIndex - 1)
-                      }
-                  }
-
-                  btnCopyLogs.setOnClickListener {
-                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                      cm.setPrimaryClip(ClipData.newPlainText("tt_native_logs", logBuilder.toString()))
-                      Toast.makeText(this, "Логи скопированы", Toast.LENGTH_SHORT).show()
                   }
               }
 
@@ -1270,21 +1674,18 @@ jobs:
                   if (!hasMore || isFetching.get()) return
                   val posInDecade = if (currentPosOneBased <= 0) 0 else ((currentPosOneBased - 1) % TARGET_BATCH_SIZE) + 1
                   if (posInDecade >= 7) {
-                      appendLog("Фоновая подгрузка следующей пачки до $TARGET_BATCH_SIZE (ролик #$currentPosOneBased)")
+                      appendLog("Фоновая подгрузка до $TARGET_BATCH_SIZE (ролик #$currentPosOneBased)")
                       loadBatchAsync(reset = false, forceNewSession = false)
                   }
               }
 
-              private fun publishReadyVideoImmediately(readyItem: VideoItem, activeGen: Int, isReset: Boolean) {
+              private fun publishReadyVideoImmediately(readyItem: VideoItem, activeGen: Int) {
                   runOnUiThread {
                       if (activeGen != sessionGeneration.get() || isFinishing) return@runOnUiThread
                       if (!knownIds.add(readyItem.id)) return@runOnUiThread
                       items.add(readyItem)
                       updateCounter()
-                      if (isReset && currentIndex < 0) {
-                          isSwitchingSession = false
-                          playIndex(items.lastIndex)
-                      } else if (currentIndex < 0) {
+                      if (currentIndex < 0) {
                           isSwitchingSession = false
                           playIndex(items.lastIndex)
                       }
@@ -1309,6 +1710,8 @@ jobs:
 
                   if (reset) {
                       cancelPrepareTimeout()
+                      stopHoldingModes()
+                      closeDrawer()
                       runOnUiThread { runCatching { videoView.stopPlayback() } }
                       items.clear()
                       knownIds.clear()
@@ -1325,7 +1728,7 @@ jobs:
 
                   runOnUiThread {
                       if (reset) {
-                          statusView.text = "Запуск первого готового видео [$region]..."
+                          statusView.text = "Запуск [$region]..."
                       }
                   }
 
@@ -1352,7 +1755,7 @@ jobs:
                                   val file = engine.downloadVideoToCache(vid) { activeGen != sessionGeneration.get() }
                                   if (file != null && activeGen == sessionGeneration.get()) {
                                       batchAddedCount.incrementAndGet()
-                                      publishReadyVideoImmediately(vid.copy(localFile = file), activeGen, reset)
+                                      publishReadyVideoImmediately(vid.copy(localFile = file), activeGen)
                                   }
                                   Pair(vid, file)
                               }))
@@ -1371,7 +1774,7 @@ jobs:
                               }
                               if (!anyPending) break
                               try {
-                                  Thread.sleep(120L)
+                                  Thread.sleep(100L)
                               } catch (_: InterruptedException) {
                                   break
                               }
@@ -1388,7 +1791,7 @@ jobs:
                                   statusView.text = if (batch.err.isNotEmpty()) {
                                       "Ошибка: ${batch.err}"
                                   } else {
-                                      "Нет готовых видео (HTTP ${batch.httpStatus}, tt=${batch.ttStatus})"
+                                      "Нет видео (HTTP ${batch.httpStatus})"
                                   }
                               }
                           }
@@ -1402,6 +1805,7 @@ jobs:
               }
 
               private fun playNext() {
+                  stopHoldingModes()
                   var nextIdx = currentIndex + 1
                   while (nextIdx < items.size) {
                       val candidate = items[nextIdx]
@@ -1414,15 +1818,16 @@ jobs:
                   }
 
                   if (hasMore) {
-                      statusView.text = "Подгружаю пачку до $TARGET_BATCH_SIZE..."
+                      statusView.text = "Подгружаю..."
                       loadBatchAsync(reset = false, forceNewSession = false)
                   } else {
-                      statusView.text = "Новых роликов нет — жми ↻ или смени регион"
+                      statusView.text = "Конец очереди — смени регион"
                   }
               }
 
               private fun playIndex(index: Int) {
                   if (index !in items.indices) return
+                  stopHoldingModes()
                   val item = items[index]
                   val localFile = resolveFileForItem(index)
                   if (failedIds.contains(item.id) || localFile == null) {
@@ -1430,7 +1835,7 @@ jobs:
                       if (index + 1 < items.size) {
                           playIndex(index + 1)
                       } else {
-                          statusView.text = "Файл видео не готов — жми «Следующее ↓»"
+                          statusView.text = "Ожидание файла..."
                       }
                       return
                   }
@@ -1441,7 +1846,17 @@ jobs:
                   val hintTag = if (item.regionHint.isNotBlank()) " [${item.regionHint}]" else ""
                   authorView.text = "@${item.author}$hintTag"
                   titleView.text = item.title
-                  statusView.text = "[${selectedRegion()}] Ролик #${index + 1}"
+                  statusView.text = "[${selectedRegion()}] #${index + 1}"
+
+                  val extraComments = customCommentsByVideo[item.id]?.size ?: 0
+                  commentsBtn.text = "💬 ${formatCount(item.commentCount + extraComments)}"
+
+                  if (activeDrawerMode == "PROFILE") {
+                      activeDrawerMode = "NONE"
+                      openDrawer("PROFILE")
+                  } else if (activeDrawerMode == "COMMENTS") {
+                      refreshCommentsText(item)
+                  }
 
                   appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
                   videoView.setVideoPath(localFile.absolutePath)
@@ -1452,6 +1867,7 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  stopHoldingModes()
                   isSwitchingSession = true
                   cancelPrepareTimeout()
                   sessionGeneration.incrementAndGet()
