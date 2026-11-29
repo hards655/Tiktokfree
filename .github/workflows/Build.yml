@@ -36,6 +36,12 @@ jobs:
               with open(path, "w", encoding="utf-8", newline="\n") as f:
                   f.write(content.lstrip("\n"))
 
+          write_file("gradle.properties", """
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          """)
+
           write_file("gradle/wrapper/gradle-wrapper.properties", """
           distributionBase=GRADLE_USER_HOME
           distributionPath=wrapper/dists
@@ -860,7 +866,13 @@ jobs:
           EOF
 
       - name: Assemble Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log || {
+            echo "=== LAST 80 LINES OF BUILD LOG ==="
+            tail -n 80 build.log
+            exit 1
+          }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
