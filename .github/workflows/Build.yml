@@ -45,27 +45,29 @@ jobs:
           rm -rf app/src/main/assets
           python3 - << 'EOF'
           import os
+          import base64
 
-          def write_file(path, content):
+          def write_b64(path, b64_str):
               parent = os.path.dirname(path)
               if parent:
                   os.makedirs(parent, exist_ok=True)
-              with open(path, "w", encoding="utf-8", newline="\n") as f:
-                  f.write(content.lstrip("\n"))
+              raw = base64.b64decode("".join(b64_str.split()))
+              with open(path, "wb") as f:
+                  f.write(raw)
 
           sdk_dir = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk"
           if os.path.isdir(sdk_dir):
-              write_file("local.properties", f"sdk.dir={sdk_dir}\n")
+              write_b64("local.properties", base64.b64encode(f"sdk.dir={sdk_dir}\n".encode("utf-8")).decode("ascii"))
 
-          write_file("gradle.properties", """
+          GRADLE_PROPS = r"""
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
           org.gradle.parallel=false
           org.gradle.caching=true
           android.useAndroidX=true
           android.nonTransitiveRClass=true
-          """)
+          """.lstrip("\n")
 
-          write_file("settings.gradle.kts", """
+          SETTINGS_GRADLE = r"""
           pluginManagement {
               repositories {
                   google()
@@ -84,16 +86,16 @@ jobs:
 
           rootProject.name = "TikTokGuestNative"
           include(":app")
-          """)
+          """.lstrip("\n")
 
-          write_file("build.gradle.kts", """
+          ROOT_BUILD_GRADLE = r"""
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          """)
+          """.lstrip("\n")
 
-          write_file("app/build.gradle.kts", """
+          APP_BUILD_GRADLE = r"""
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -107,8 +109,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "2.1"
+                  versionCode = 6
+                  versionName = "2.2"
               }
 
               buildTypes {
@@ -135,9 +137,9 @@ jobs:
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("com.squareup.okhttp3:okhttp:4.12.0")
           }
-          """)
+          """.lstrip("\n")
 
-          write_file("app/src/main/AndroidManifest.xml", """
+          ANDROID_MANIFEST = r"""
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -163,9 +165,9 @@ jobs:
 
               </application>
           </manifest>
-          """)
+          """.lstrip("\n")
 
-          write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt", """
+          ENGINE_KT = r"""
           package com.flvmefrkr.tiktokfeed
 
           import okhttp3.Cookie
@@ -622,9 +624,9 @@ jobs:
                   else -> "America/New_York"
               }
           }
-          """)
+          """.lstrip("\n")
 
-          write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt", """
+          MAIN_ACTIVITY_KT = r"""
           package com.flvmefrkr.tiktokfeed
 
           import android.content.ClipData
@@ -1097,7 +1099,21 @@ jobs:
                   ioPool.shutdownNow()
               }
           }
-          """)
+          """.lstrip("\n")
+
+          files = {
+              "gradle.properties": GRADLE_PROPS,
+              "settings.gradle.kts": SETTINGS_GRADLE,
+              "build.gradle.kts": ROOT_BUILD_GRADLE,
+              "app/build.gradle.kts": APP_BUILD_GRADLE,
+              "app/src/main/AndroidManifest.xml": ANDROID_MANIFEST,
+              "app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt": ENGINE_KT,
+              "app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt": MAIN_ACTIVITY_KT,
+          }
+
+          for rel_path, content in files.items():
+              encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+              write_b64(rel_path, encoded)
           EOF
           ls -la
           gradle wrapper --gradle-version 8.7 --distribution-type bin --no-daemon
