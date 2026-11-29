@@ -19,12 +19,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Cache Gradle packages and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-8.7-agp-8.5.2-kt-1.9.24-${{ hashFiles('.github/workflows/Build.yml') }}
+          restore-keys: |
+            gradle-8.7-agp-8.5.2-kt-1.9.24-
+
       - name: Install Gradle 8.7
         run: |
           set -e
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
-          unzip -q -o /tmp/gradle.zip -d /opt/gradle
-          ln -sf /opt/gradle/gradle-8.7/bin/gradle /usr/local/bin/gradle
+          if [ ! -x /opt/gradle/gradle-8.7/bin/gradle ]; then
+            curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
+            unzip -q -o /tmp/gradle.zip -d /opt/gradle
+            ln -sf /opt/gradle/gradle-8.7/bin/gradle /usr/local/bin/gradle
+          fi
           gradle --version
 
       - name: Generate Native Kotlin Android Project
@@ -46,6 +58,8 @@ jobs:
 
           write_file("gradle.properties", """
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          org.gradle.parallel=false
+          org.gradle.caching=true
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           """)
@@ -54,8 +68,8 @@ jobs:
           pluginManagement {
               repositories {
                   google()
-                  mavenCentral()
                   gradlePluginPortal()
+                  mavenCentral()
               }
           }
 
@@ -315,48 +329,49 @@ jobs:
 
                   for (cat in categories) {
                       val cookies = cookieJar.getCookieMap()
-                      val urlBuilder = Uri.parse("https://www.tiktok.com/api/explore/item_list/").buildUpon()
-                          .appendQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
-                          .appendQueryParameter("aid", "1988")
-                          .appendQueryParameter("app_language", appLangForRegion(targetRegion))
-                          .appendQueryParameter("app_name", "tiktok_web")
-                          .appendQueryParameter("browser_language", languageForRegion(targetRegion).substringBefore(","))
-                          .appendQueryParameter("browser_name", "Mozilla")
-                          .appendQueryParameter("browser_online", "true")
-                          .appendQueryParameter("browser_platform", "Linux armv8l")
-                          .appendQueryParameter("browser_version", USER_AGENT.removePrefix("Mozilla/"))
-                          .appendQueryParameter("categoryType", cat)
-                          .appendQueryParameter("channel", "tiktok_web")
-                          .appendQueryParameter("cookie_enabled", "true")
-                          .appendQueryParameter("count", count.toString())
-                          .appendQueryParameter("cursor", cursor.toString())
-                          .appendQueryParameter("data_collection_enabled", "true")
-                          .appendQueryParameter("device_id", webId)
-                          .appendQueryParameter("device_platform", "web_pc")
-                          .appendQueryParameter("focus_state", "true")
-                          .appendQueryParameter("from_page", "explore")
-                          .appendQueryParameter("history_len", "2")
-                          .appendQueryParameter("is_fullscreen", "false")
-                          .appendQueryParameter("is_page_visible", "true")
-                          .appendQueryParameter("language", appLangForRegion(targetRegion))
-                          .appendQueryParameter("odinId", webId)
-                          .appendQueryParameter("os", "android")
-                          .appendQueryParameter("priority_region", targetRegion)
-                          .appendQueryParameter("region", targetRegion)
-                          .appendQueryParameter("screen_height", "915")
-                          .appendQueryParameter("screen_width", "412")
-                          .appendQueryParameter("tz_name", tzForRegion(targetRegion))
-                          .appendQueryParameter("webcast_language", appLangForRegion(targetRegion))
+                      val baseHttpUrl = "https://www.tiktok.com/api/explore/item_list/".toHttpUrlOrNull() ?: continue
+                      val urlBuilder = baseHttpUrl.newBuilder()
+                          .addQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
+                          .addQueryParameter("aid", "1988")
+                          .addQueryParameter("app_language", appLangForRegion(targetRegion))
+                          .addQueryParameter("app_name", "tiktok_web")
+                          .addQueryParameter("browser_language", languageForRegion(targetRegion).substringBefore(","))
+                          .addQueryParameter("browser_name", "Mozilla")
+                          .addQueryParameter("browser_online", "true")
+                          .addQueryParameter("browser_platform", "Linux armv8l")
+                          .addQueryParameter("browser_version", USER_AGENT.removePrefix("Mozilla/"))
+                          .addQueryParameter("categoryType", cat)
+                          .addQueryParameter("channel", "tiktok_web")
+                          .addQueryParameter("cookie_enabled", "true")
+                          .addQueryParameter("count", count.toString())
+                          .addQueryParameter("cursor", cursor.toString())
+                          .addQueryParameter("data_collection_enabled", "true")
+                          .addQueryParameter("device_id", webId)
+                          .addQueryParameter("device_platform", "web_pc")
+                          .addQueryParameter("focus_state", "true")
+                          .addQueryParameter("from_page", "explore")
+                          .addQueryParameter("history_len", "2")
+                          .addQueryParameter("is_fullscreen", "false")
+                          .addQueryParameter("is_page_visible", "true")
+                          .addQueryParameter("language", appLangForRegion(targetRegion))
+                          .addQueryParameter("odinId", webId)
+                          .addQueryParameter("os", "android")
+                          .addQueryParameter("priority_region", targetRegion)
+                          .addQueryParameter("region", targetRegion)
+                          .addQueryParameter("screen_height", "915")
+                          .addQueryParameter("screen_width", "412")
+                          .addQueryParameter("tz_name", tzForRegion(targetRegion))
+                          .addQueryParameter("webcast_language", appLangForRegion(targetRegion))
 
                       val msToken = cookies["msToken"]
                       if (!msToken.isNullOrBlank()) {
-                          urlBuilder.appendQueryParameter("msToken", msToken)
+                          urlBuilder.addQueryParameter("msToken", msToken)
                       }
 
                       onLog("Запрос item_list region=$targetRegion cat=$cat cursor=$cursor")
                       try {
                           val req = Request.Builder()
-                              .url(urlBuilder.build().toString())
+                              .url(urlBuilder.build())
                               .header("User-Agent", USER_AGENT)
                               .header("Accept", "application/json, text/plain, */*")
                               .header("Accept-Language", languageForRegion(targetRegion))
@@ -1200,13 +1215,26 @@ jobs:
       - name: Assemble Debug APK
         run: |
           set -o pipefail
-          ./gradlew assembleDebug --console=plain --stacktrace 2>&1 | tee build.log || {
-            echo "=== COMPILER ERRORS ==="
-            grep -E "(^e:|error:|FAILURE:|Caused by:)" build.log | tail -n 60
-            echo "=== LAST 80 LINES ==="
-            tail -n 80 build.log
-            exit 1
-          }
+          attempt=1
+          max_attempts=3
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "=== Gradle build attempt $attempt/$max_attempts ==="
+            if ./gradlew assembleDebug --no-daemon --max-workers=1 --console=plain --stacktrace 2>&1 | tee build.log; then
+              exit 0
+            fi
+            if grep -q "429 Too Many Requests" build.log && [ "$attempt" -lt "$max_attempts" ]; then
+              sleep_sec=$((attempt * 20))
+              echo "Hit Maven Central 429 rate limit, sleeping ${sleep_sec}s before retry..."
+              sleep "$sleep_sec"
+              attempt=$((attempt + 1))
+            else
+              echo "=== COMPILER / RESOLVE ERRORS ==="
+              grep -E "(^e:|error:|FAILURE:|Caused by:|429 Too Many Requests)" build.log | tail -n 60
+              echo "=== LAST 80 LINES ==="
+              tail -n 80 build.log
+              exit 1
+            fi
+          done
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
