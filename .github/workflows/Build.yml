@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 25
-                  versionName = "5.0"
+                  versionCode = 26
+                  versionName = "6.0"
               }
 
               buildTypes {
@@ -137,7 +137,7 @@ jobs:
 
               <application
                   android:allowBackup="true"
-                  android:label="TT Guest Native"
+                  android:label="TT Studio"
                   android:theme="@style/Theme.AppCompat.NoActionBar"
                   android:usesCleartextTraffic="true">
 
@@ -230,9 +230,9 @@ jobs:
                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                   const val BROWSER_VERSION =
                       "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                  const val MAX_VIDEO_BYTES = 45L * 1024L * 1024L
+                  const val MAX_VIDEO_BYTES = 50L * 1024L * 1024L
                   const val MIN_VALID_VIDEO_BYTES = 32L * 1024L
-                  const val MAX_CACHE_BYTES = 180L * 1024L * 1024L
+                  const val MAX_CACHE_BYTES = 200L * 1024L * 1024L
                   private val CATEGORIES = listOf("110", "111", "112", "113", "114")
                   private val START_CURSORS = listOf(0, 15, 30, 45, 60)
                   private val GEO_ENDPOINTS = listOf(
@@ -364,9 +364,9 @@ jobs:
                       .cookieJar(cookieJar)
                       .followRedirects(true)
                       .followSslRedirects(true)
-                      .connectTimeout(5, TimeUnit.SECONDS)
-                      .readTimeout(14, TimeUnit.SECONDS)
-                      .callTimeout(24, TimeUnit.SECONDS)
+                      .connectTimeout(4, TimeUnit.SECONDS)
+                      .readTimeout(10, TimeUnit.SECONDS)
+                      .callTimeout(18, TimeUnit.SECONDS)
                   resolveProxy()?.let { b.proxy(it) }
                   return b.build()
               }
@@ -380,7 +380,7 @@ jobs:
                   if (proxyHost.isNotEmpty() && proxyPort in 1..65535) {
                       onLog("Прокси включён: ${this.proxyType} $proxyHost:$proxyPort")
                   } else {
-                      onLog("Прокси отключён: прямой сетевой маршрут")
+                      onLog("Прокси отключён: прямой маршрут")
                   }
               }
 
@@ -484,6 +484,34 @@ jobs:
               private fun generateSignature(urlString: String, msToken: String): String {
                   val raw = sha256Hex("$urlString::$msToken::${System.currentTimeMillis() / 1000L}")
                   return "_" + raw.take(40)
+              }
+
+              private fun refreshTokenFromPage(pageUrl: String) {
+                  try {
+                      val req = Request.Builder()
+                          .url(pageUrl)
+                          .header("User-Agent", USER_AGENT)
+                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                          .header("Accept-Language", languageForRegion(currentRegion))
+                          .build()
+                      apiClient.newCall(req).execute().use { resp ->
+                          val headerToken = resp.header("x-ms-token")
+                              ?: resp.headers("Set-Cookie")
+                                  .firstOrNull { it.startsWith("msToken=") }
+                                  ?.substringAfter("msToken=")
+                                  ?.substringBefore(";")
+                          val html = resp.body?.string() ?: ""
+                          val found = cookieJar.getCookieMap()["msToken"]
+                              ?.takeIf { it.isNotBlank() }
+                              ?: headerToken?.takeIf { it.isNotBlank() }
+                              ?: extractMsTokenFromHtml(html)
+                          if (!found.isNullOrBlank()) {
+                              activeMsToken = found
+                              cookieJar.setCookieValue("msToken", activeMsToken)
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
               }
 
               @Synchronized
@@ -671,14 +699,19 @@ jobs:
                   )
               }
 
-              fun fetchRemoteComments(videoId: String): Pair<List<Pair<String, String>>, String?> {
+              fun fetchRemoteComments(item: VideoItem): Pair<List<Pair<String, String>>, String?> {
+                  val cleanUser = item.author.removePrefix("@").trim()
+                  if (cleanUser.isNotEmpty() && cleanUser != "guest") {
+                      refreshTokenFromPage("https://www.tiktok.com/@$cleanUser/video/${item.id}")
+                  }
+
                   val base = "https://www.tiktok.com/api/comment/list/".toHttpUrlOrNull() ?: return Pair(emptyList(), "URL error")
                   val msToken = cookieJar.getCookieMap()["msToken"]?.takeIf { it.isNotBlank() } ?: activeMsToken
                   val url = base.newBuilder()
                       .addQueryParameter("aid", "1988")
                       .addQueryParameter("app_name", "tiktok_web")
-                      .addQueryParameter("aweme_id", videoId)
-                      .addQueryParameter("count", "20")
+                      .addQueryParameter("aweme_id", item.id)
+                      .addQueryParameter("count", "25")
                       .addQueryParameter("cursor", "0")
                       .addQueryParameter("device_id", webId)
                       .addQueryParameter("region", currentRegion)
@@ -701,12 +734,13 @@ jobs:
                       apiClient.newCall(req).execute().use { resp ->
                           val body = resp.body?.string() ?: ""
                           if (!resp.isSuccessful || body.length < 10) {
-                              return Pair(emptyList(), "HTTP ${resp.code} (${body.length}B)")
+                              return Pair(emptyList(), "HTTP ${resp.code}")
                           }
                           val root = JSONObject(body)
                           val arr = root.optJSONArray("comments")
                           if (arr == null || arr.length() == 0) {
-                              val statusMsg = root.optString("status_msg", "").ifBlank { "комментарии закрыты или пусты в гостевом API" }
+                              val statusMsg = root.optString("status_msg", "")
+                                  .ifBlank { "сервер не отдал комментарии в гостевом режиме" }
                               return Pair(emptyList(), statusMsg)
                           }
                           val list = ArrayList<Pair<String, String>>()
@@ -722,7 +756,7 @@ jobs:
                               }
                           }
                           if (list.isEmpty()) {
-                              Pair(emptyList(), "текст комментариев пуст")
+                              Pair(emptyList(), "комментарии пусты")
                           } else {
                               Pair(list, null)
                           }
@@ -856,6 +890,16 @@ jobs:
                   )
               }
 
+              private fun prioritizeMediaUrls(rawUrls: List<String>): List<String> {
+                  return rawUrls.sortedBy { u ->
+                      when {
+                          u.contains("mime_type=video_mp4") -> 0
+                          u.contains("bitrate") -> 1
+                          else -> 2
+                      }
+                  }
+              }
+
               fun downloadVideoToCache(item: VideoItem, isCancelled: () -> Boolean = { false }): File? {
                   if (isCancelled()) return null
                   if (!cacheDir.exists()) cacheDir.mkdirs()
@@ -868,22 +912,26 @@ jobs:
 
                   val tmpFile = File(cacheDir, "$safeName.${Thread.currentThread().id}.tmp")
                   val statuses = ArrayList<String>()
+                  val orderedUrls = prioritizeMediaUrls(item.urls)
 
-                  for ((idx, candidateUrl) in item.urls.withIndex()) {
+                  for ((idx, candidateUrl) in orderedUrls.withIndex()) {
                       if (isCancelled()) {
                           tmpFile.delete()
                           return null
                       }
                       try {
-                          val req = Request.Builder()
+                          val reqBuilder = Request.Builder()
                               .url(candidateUrl)
                               .header("User-Agent", USER_AGENT)
                               .header("Referer", "https://www.tiktok.com/")
+                              .header("Origin", "https://www.tiktok.com")
                               .header("Accept", "*/*")
-                              .header("Range", "bytes=0-")
-                              .build()
 
-                          videoClient.newCall(req).execute().use { resp ->
+                          if (idx < 3) {
+                              reqBuilder.header("Range", "bytes=0-")
+                          }
+
+                          videoClient.newCall(reqBuilder.build()).execute().use { resp ->
                               if (!resp.isSuccessful) {
                                   statuses.add("#${idx + 1}:HTTP ${resp.code}")
                                   return@use
@@ -942,7 +990,7 @@ jobs:
                   }
 
                   if (!isCancelled()) {
-                      onLog("Видео ${item.id}: не скачано [${statuses.take(5).joinToString(", ")}]")
+                      onLog("Видео ${item.id}: пропуск [${statuses.take(4).joinToString(", ")}]")
                   }
                   return null
               }
@@ -1142,6 +1190,7 @@ jobs:
           import android.widget.EditText
           import android.widget.FrameLayout
           import android.widget.LinearLayout
+          import android.widget.ProgressBar
           import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
@@ -1185,6 +1234,9 @@ jobs:
               private lateinit var counterView: TextView
               private lateinit var regionSpinner: Spinner
               private lateinit var gestureHudView: TextView
+              private lateinit var pauseOverlayBar: LinearLayout
+              private lateinit var progressBar: ProgressBar
+              private lateinit var timeLabelView: TextView
               private lateinit var authorView: TextView
               private lateinit var titleView: TextView
 
@@ -1220,7 +1272,7 @@ jobs:
               @Volatile private var isSwitchingSession = false
               private val logBuilder = StringBuilder()
 
-              private var activeDrawerMode = "NONE" // NONE, PROFILE, COMMENTS, PROXY, LOGS
+              private var activeDrawerMode = "NONE"
               private var isFastForwardHolding = false
               private var isRewindingHolding = false
 
@@ -1231,6 +1283,7 @@ jobs:
                           val cur = exoPlayer.currentPosition
                           val nextPos = (cur - 400L).coerceAtLeast(0L)
                           exoPlayer.seekTo(nextPos)
+                          syncPauseTimeline()
                           if (nextPos == 0L) {
                               val prevIdx = if (currentIndex > 0) currentIndex - 1 else items.lastIndex
                               if (prevIdx in items.indices && prevIdx != currentIndex) {
@@ -1239,6 +1292,15 @@ jobs:
                           }
                       }
                       mainHandler.postDelayed(this, 85L)
+                  }
+              }
+
+              private val timelineRunnable = object : Runnable {
+                  override fun run() {
+                      syncPauseTimeline()
+                      if (pauseOverlayBar.visibility == View.VISIBLE) {
+                          mainHandler.postDelayed(this, 250L)
+                      }
                   }
               }
 
@@ -1283,6 +1345,49 @@ jobs:
                   else -> n.toString()
               }
 
+              private fun formatTime(ms: Long): String {
+                  val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
+                  val m = totalSec / 60
+                  val s = totalSec % 60
+                  return String.format(Locale.US, "%02d:%02d", m, s)
+              }
+
+              private fun syncPauseTimeline() {
+                  runCatching {
+                      val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
+                      val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                      if (dur > 0L) {
+                          progressBar.max = 1000
+                          progressBar.progress = ((cur * 1000L) / dur).toInt().coerceIn(0, 1000)
+                      } else {
+                          progressBar.progress = 0
+                      }
+                      timeLabelView.text = "${formatTime(cur)} / ${formatTime(dur)}"
+                  }
+              }
+
+              private fun togglePauseBySingleTap() {
+                  if (activeDrawerMode != "NONE") {
+                      closeDrawer()
+                      return
+                  }
+                  runCatching {
+                      if (exoPlayer.playWhenReady) {
+                          exoPlayer.playWhenReady = false
+                          pauseOverlayBar.visibility = View.VISIBLE
+                          syncPauseTimeline()
+                          showHud("❚❚ ПАУЗА", 850L)
+                          mainHandler.removeCallbacks(timelineRunnable)
+                          mainHandler.post(timelineRunnable)
+                      } else {
+                          exoPlayer.playWhenReady = true
+                          pauseOverlayBar.visibility = View.GONE
+                          mainHandler.removeCallbacks(timelineRunnable)
+                          showHud("▶ ИГРАЕТ", 700L)
+                      }
+                  }
+              }
+
               private fun showHud(text: String, durationMs: Long = 900L) {
                   gestureHudView.text = text
                   gestureHudView.visibility = View.VISIBLE
@@ -1304,6 +1409,7 @@ jobs:
                       runCatching {
                           exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
                           exoPlayer.playWhenReady = true
+                          pauseOverlayBar.visibility = View.GONE
                       }
                   }
                   if (isRewindingHolding) {
@@ -1312,6 +1418,7 @@ jobs:
                       runCatching {
                           exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
                           exoPlayer.playWhenReady = true
+                          pauseOverlayBar.visibility = View.GONE
                       }
                   }
                   gestureHudView.visibility = View.GONE
@@ -1321,6 +1428,7 @@ jobs:
                   runCatching {
                       exoPlayer.playbackParameters = PlaybackParameters(2.0f)
                       exoPlayer.playWhenReady = true
+                      pauseOverlayBar.visibility = View.GONE
                       isFastForwardHolding = true
                       showHud("2x ▶▶", 0L)
                   }
@@ -1344,6 +1452,7 @@ jobs:
                           (cur + deltaSec * 1000L).coerceAtLeast(0L)
                       }
                       exoPlayer.seekTo(target)
+                      syncPauseTimeline()
                       showHud(if (deltaSec > 0) "+${deltaSec}с ▶" else "◀ ${deltaSec}с", 750L)
                   }
               }
@@ -1394,7 +1503,7 @@ jobs:
                           if (item != null) {
                               refreshCommentsText(item, "Загрузка комментариев...")
                               ioPool.execute {
-                                  val (remote, errMsg) = engine.fetchRemoteComments(item.id)
+                                  val (remote, errMsg) = engine.fetchRemoteComments(item)
                                   runOnUiThread {
                                       if (remote.isNotEmpty()) {
                                           remoteCommentsCache[item.id] = remote
@@ -1412,9 +1521,9 @@ jobs:
                           drawerTitle.text = "Гео / Прокси"
                           proxyBox.visibility = View.VISIBLE
                           drawerBody.text = buildString {
-                              append("Текущий маршрут: ${engine.proxyStatusLabel()}\n")
-                              append("Выбранный регион: ${selectedRegion()}\n\n")
-                              append("Для реальной смены гео на стороне TikTok укажи HTTP или SOCKS5 прокси (или системный VPN) и нажми «Применить».")
+                              append("Маршрут: ${engine.proxyStatusLabel()}\n")
+                              append("Регион: ${selectedRegion()}\n\n")
+                              append("Укажи HTTP или SOCKS5 прокси (или системный VPN) для реального гео-IP и нажми «Применить».")
                           }
                       }
                       "LOGS" -> {
@@ -1483,7 +1592,7 @@ jobs:
                       if (consecutivePlayerErrors < 4) {
                           playNext()
                       } else {
-                          statusView.text = "Долго грузится — свайпни или ↻"
+                          statusView.text = "Долго грузится — свайпни"
                       }
                   }
                   prepareTimeoutRunnable = r
@@ -1499,8 +1608,8 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  window.statusBarColor = Color.parseColor("#080a0e")
-                  window.navigationBarColor = Color.parseColor("#080a0e")
+                  window.statusBarColor = Color.parseColor("#090b10")
+                  window.navigationBarColor = Color.parseColor("#090b10")
 
                   val videoCacheDir = File(cacheDir, "tt_videos")
                   engine = TikTokGuestEngine(videoCacheDir) { msg -> appendLog(msg) }
@@ -1513,9 +1622,11 @@ jobs:
                               if (playbackState == Player.STATE_READY) {
                                   cancelPrepareTimeout()
                                   consecutivePlayerErrors = 0
+                                  syncPauseTimeline()
                               } else if (playbackState == Player.STATE_ENDED) {
                                   cancelPrepareTimeout()
                                   stopHoldingModes()
+                                  pauseOverlayBar.visibility = View.GONE
                                   playNext()
                               }
                           }
@@ -1523,6 +1634,7 @@ jobs:
                           override fun onPlayerError(error: PlaybackException) {
                               cancelPrepareTimeout()
                               stopHoldingModes()
+                              pauseOverlayBar.visibility = View.GONE
                               if (isSwitchingSession || isFinishing) return
                               val badItem = items.getOrNull(currentIndex) ?: return
                               failedIds.add(badItem.id)
@@ -1538,7 +1650,7 @@ jobs:
                   }
 
                   rootStage = FrameLayout(this).apply {
-                      setBackgroundColor(Color.parseColor("#080a0e"))
+                      setBackgroundColor(Color.parseColor("#090b10"))
                       layoutParams = ViewGroup.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT
@@ -1566,7 +1678,7 @@ jobs:
                   val topBar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(Color.parseColor("#88080a0e"))
+                      background = cardBg("#a6090b10", 0)
                       setPadding(dp(12), dp(10), dp(12), dp(10))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1576,8 +1688,8 @@ jobs:
                   }
 
                   val brandLabel = TextView(this).apply {
-                      text = "TT Engine"
-                      textSize = 15.5f
+                      text = "TT STUDIO"
+                      textSize = 14.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
                   }
@@ -1588,7 +1700,7 @@ jobs:
                           android.R.layout.simple_spinner_dropdown_item,
                           regions
                       )
-                      background = cardBg("#1c212b", 12, "#2f3747")
+                      background = cardBg("#181d27", 12, "#2c3547")
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1613,7 +1725,7 @@ jobs:
                       textSize = 12f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#1c212b", 12, "#2f3747")
+                      background = cardBg("#181d27", 12, "#2c3547")
                       setPadding(dp(8), dp(4), dp(8), dp(4))
                   }
 
@@ -1627,14 +1739,66 @@ jobs:
                       textSize = 16f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#cc11151d", 14, "#25f4ee")
-                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      background = cardBg("#d9101520", 16, "#25f4ee")
+                      setPadding(dp(18), dp(9), dp(18), dp(9))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           Gravity.CENTER
                       )
                   }
+
+                  pauseOverlayBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                      background = cardBg("#e0101520", 16, "#2c3547")
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      val lp = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM
+                      )
+                      lp.leftMargin = dp(14)
+                      lp.rightMargin = dp(76)
+                      lp.bottomMargin = dp(86)
+                      layoutParams = lp
+                  }
+
+                  val pauseTopRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  val pauseBadge = TextView(this).apply {
+                      text = "❚❚ ПАУЗА"
+                      textSize = 12f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#fe2c55"))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  timeLabelView = TextView(this).apply {
+                      text = "00:00 / 00:00"
+                      textSize = 11.5f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                  }
+
+                  progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 1000
+                      progress = 0
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          dp(6)
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  pauseTopRow.addView(pauseBadge)
+                  pauseTopRow.addView(timeLabelView)
+                  pauseOverlayBar.addView(pauseTopRow)
+                  pauseOverlayBar.addView(progressBar)
 
                   val rightRail = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -1665,7 +1829,7 @@ jobs:
                       textSize = 12f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      background = cardBg("#b8151b26", 14, "#313b4f")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -1680,7 +1844,7 @@ jobs:
                       textSize = 11f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
-                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      background = cardBg("#b8151b26", 14, "#313b4f")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -1695,7 +1859,7 @@ jobs:
                       textSize = 11f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      background = cardBg("#b8151b26", 14, "#313b4f")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -1712,8 +1876,8 @@ jobs:
 
                   val bottomCaption = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#99080a0e"))
-                      setPadding(dp(14), dp(10), dp(74), dp(14))
+                      setBackgroundColor(Color.parseColor("#a6090b10"))
+                      setPadding(dp(14), dp(10), dp(76), dp(14))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1729,8 +1893,8 @@ jobs:
                   }
 
                   titleView = TextView(this).apply {
-                      text = "Свайп вверх/вниз • 2x тап ±5с • удержание право 2x / лево реверс"
-                      textSize = 12.5f
+                      text = "Тап: пауза • 2x тап: ±5с • удержание: право 2x / лево реверс • свайп: лента"
+                      textSize = 12f
                       setTextColor(Color.WHITE)
                       maxLines = 2
                       val lp = LinearLayout.LayoutParams(
@@ -1747,11 +1911,11 @@ jobs:
                   sideDrawer = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       visibility = View.GONE
-                      background = cardBg("#f512161f", 16, "#25f4ee")
-                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                      background = cardBg("#f7111622", 18, "#25f4ee")
+                      setPadding(dp(13), dp(13), dp(13), dp(13))
                       val lp = FrameLayout.LayoutParams(
-                          dp(280),
-                          dp(440),
+                          dp(282),
+                          dp(445),
                           Gravity.END or Gravity.CENTER_VERTICAL
                       )
                       lp.rightMargin = dp(8)
@@ -1776,7 +1940,7 @@ jobs:
                       textSize = 11f
                       visibility = View.GONE
                       setTextColor(Color.parseColor("#25f4ee"))
-                      background = cardBg("#222836", 8, "#333c4f")
+                      background = cardBg("#202736", 8, "#334155")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -1797,7 +1961,7 @@ jobs:
                       text = "✕"
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#2b3242", 8)
+                      background = cardBg("#2a3244", 8)
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -1824,7 +1988,7 @@ jobs:
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1d2330", 8, "#334155")
+                      background = cardBg("#1a202c", 8, "#334155")
                       setPadding(dp(8), dp(6), dp(8), dp(6))
                   }
 
@@ -1844,7 +2008,7 @@ jobs:
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1d2330", 8, "#334155")
+                      background = cardBg("#1a202c", 8, "#334155")
                       setPadding(dp(8), dp(6), dp(8), dp(6))
                       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   }
@@ -1855,7 +2019,7 @@ jobs:
                           android.R.layout.simple_spinner_dropdown_item,
                           listOf("HTTP", "SOCKS5")
                       )
-                      background = cardBg("#1d2330", 8, "#334155")
+                      background = cardBg("#1a202c", 8, "#334155")
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1923,7 +2087,7 @@ jobs:
                       setHintTextColor(Color.parseColor("#94a3b8"))
                       textSize = 12f
                       setTextColor(Color.WHITE)
-                      background = cardBg("#1d2330", 10, "#334155")
+                      background = cardBg("#1a202c", 10, "#334155")
                       setPadding(dp(10), dp(6), dp(10), dp(6))
                       layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                   }
@@ -1965,6 +2129,7 @@ jobs:
                   rootStage.addView(playerView)
                   rootStage.addView(touchSurface)
                   rootStage.addView(gestureHudView)
+                  rootStage.addView(pauseOverlayBar)
                   rootStage.addView(topBar)
                   rootStage.addView(rightRail)
                   rootStage.addView(bottomCaption)
@@ -1974,6 +2139,11 @@ jobs:
                   val gestureDetector = GestureDetector(
                       this,
                       object : GestureDetector.SimpleOnGestureListener() {
+                          override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                              togglePauseBySingleTap()
+                              return true
+                          }
+
                           override fun onDoubleTap(e: MotionEvent): Boolean {
                               val midX = touchSurface.width / 2f
                               if (e.x < midX) {
@@ -2086,6 +2256,7 @@ jobs:
                       cancelPrepareTimeout()
                       stopHoldingModes()
                       closeDrawer()
+                      pauseOverlayBar.visibility = View.GONE
                       runOnUiThread { runCatching { exoPlayer.stop() } }
                       items.clear()
                       knownIds.clear()
@@ -2180,6 +2351,7 @@ jobs:
 
               private fun playNext() {
                   stopHoldingModes()
+                  pauseOverlayBar.visibility = View.GONE
                   var nextIdx = currentIndex + 1
                   while (nextIdx < items.size) {
                       val candidate = items[nextIdx]
@@ -2202,6 +2374,7 @@ jobs:
               private fun playIndex(index: Int) {
                   if (index !in items.indices) return
                   stopHoldingModes()
+                  pauseOverlayBar.visibility = View.GONE
                   val item = items[index]
                   val localFile = resolveFileForItem(index)
                   if (failedIds.contains(item.id) || localFile == null) {
@@ -2244,6 +2417,7 @@ jobs:
               override fun onDestroy() {
                   super.onDestroy()
                   stopHoldingModes()
+                  mainHandler.removeCallbacks(timelineRunnable)
                   isSwitchingSession = true
                   cancelPrepareTimeout()
                   sessionGeneration.incrementAndGet()
