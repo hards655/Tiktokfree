@@ -39,9 +39,10 @@ jobs:
           fi
           gradle --version
 
-      - name: Generate Native Kotlin Android Project
+      - name: Generate Pure Native Kotlin Android Project
         run: |
           set -e
+          rm -rf app/src/main/assets
           python3 - << 'EOF'
           import os
 
@@ -106,8 +107,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 4
+                  versionName = "2.0"
               }
 
               buildTypes {
@@ -145,7 +146,7 @@ jobs:
 
               <application
                   android:allowBackup="true"
-                  android:label="TT Guest Feed"
+                  android:label="TT Guest Native"
                   android:theme="@style/Theme.AppCompat.NoActionBar"
                   android:usesCleartextTraffic="true">
 
@@ -167,32 +168,51 @@ jobs:
           write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt", """
           package com.flvmefrkr.tiktokfeed
 
-          import android.net.Uri
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebResourceResponse
           import okhttp3.Cookie
           import okhttp3.CookieJar
           import okhttp3.HttpUrl
           import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
           import okhttp3.OkHttpClient
           import okhttp3.Request
-          import org.json.JSONArray
           import org.json.JSONObject
-          import java.io.ByteArrayInputStream
-          import java.net.URLEncoder
+          import java.io.File
+          import java.io.FileOutputStream
           import java.util.UUID
           import java.util.concurrent.ConcurrentHashMap
           import java.util.concurrent.TimeUnit
           import kotlin.math.abs
 
-          class TikTokGuestEngine(private val onLog: (String) -> Unit) {
+          data class VideoItem(
+              val id: String,
+              val author: String,
+              val title: String,
+              val url: String
+          )
+
+          data class FeedBatchResult(
+              val items: List<VideoItem>,
+              val nextCursor: Int,
+              val hasMore: Boolean,
+              val httpStatus: Int,
+              val ttStatus: Int,
+              val rawLen: Int,
+              val err: String
+          )
+
+          class TikTokGuestEngine(
+              private val cacheDir: File,
+              private val onLog: (String) -> Unit
+          ) {
 
               companion object {
                   const val USER_AGENT =
-                      "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                  const val BROWSER_VERSION =
+                      "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                  const val MAX_VIDEO_BYTES = 15L * 1024L * 1024L
               }
 
-              private class MemoryCookieJar : CookieJar {
+              private class SessionCookieJar : CookieJar {
                   private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
 
                   override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
@@ -246,14 +266,15 @@ jobs:
                   }
               }
 
-              private val cookieJar = MemoryCookieJar()
+              private val cookieJar = SessionCookieJar()
 
-              private val client: OkHttpClient = OkHttpClient.Builder()
+              private val httpClient: OkHttpClient = OkHttpClient.Builder()
                   .cookieJar(cookieJar)
                   .followRedirects(true)
                   .followSslRedirects(true)
                   .connectTimeout(6, TimeUnit.SECONDS)
-                  .readTimeout(8, TimeUnit.SECONDS)
+                  .readTimeout(10, TimeUnit.SECONDS)
+                  .callTimeout(15, TimeUnit.SECONDS)
                   .build()
 
               @Volatile
@@ -264,255 +285,265 @@ jobs:
 
               private val seenIds = HashSet<String>()
 
-              @Synchronized
-              fun resetAndWarmup(region: String): JSONObject {
-                  currentRegion = region.ifBlank { "US" }.uppercase()
-                  seenIds.clear()
-                  val rawNum = abs(UUID.randomUUID().mostSignificantBits).toString() +
-                      abs(UUID.randomUUID().leastSignificantBits).toString()
-                  webId = rawNum.padEnd(19, '7').take(19)
-                  val csrf = UUID.randomUUID().toString().replace("-", "").take(32)
-
-                  cookieJar.seedGuestCookies(webId, csrf, currentRegion)
-                  onLog("Warmup [$currentRegion] web_id=$webId -> GET /explore")
-
-                  var warmupCode = 0
-                  var warmupErr = ""
-                  try {
-                      val req = Request.Builder()
-                          .url("https://www.tiktok.com/explore")
-                          .header("User-Agent", USER_AGENT)
-                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                          .header("Accept-Language", languageForRegion(currentRegion))
-                          .header("Upgrade-Insecure-Requests", "1")
-                          .build()
-                      client.newCall(req).execute().use { resp ->
-                          warmupCode = resp.code
-                          resp.body?.string()
-                      }
-                      onLog("Warmup ответ: HTTP $warmupCode")
-                  } catch (e: Exception) {
-                      warmupErr = "${e.javaClass.simpleName}: ${e.message}"
-                      onLog("Warmup ошибка: $warmupErr")
-                  }
-
-                  val cookies = cookieJar.getCookieMap()
-                  val out = JSONObject()
-                  out.put("ok", true)
-                  out.put("region", currentRegion)
-                  out.put("web_id", webId)
-                  out.put("warmup_status", warmupCode)
-                  out.put("warmup_err", warmupErr)
-                  out.put("has_ttwid", cookies.containsKey("ttwid"))
-                  out.put("has_msToken", cookies.containsKey("msToken"))
-                  out.put("cookie_count", cookies.size)
-                  return out
+              init {
+                  if (!cacheDir.exists()) cacheDir.mkdirs()
               }
 
               @Synchronized
-              fun fetchFeed(regionInput: String, cursor: Int, count: Int, forceNewSession: Boolean): String {
-                  val targetRegion = regionInput.ifBlank { currentRegion }.uppercase()
-                  var sessionInfo: JSONObject? = null
+              fun createFreshSession(region: String) {
+                  val reg = region.ifBlank { "US" }.uppercase()
+                  currentRegion = if (reg == "TTP2") "US" else reg
+                  seenIds.clear()
 
+                  val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
+                  val u2 = abs(UUID.randomUUID().leastSignificantBits).toString()
+                  webId = (u1 + u2).padEnd(19, '7').take(19)
+                  val csrf = UUID.randomUUID().toString().replace("-", "").take(32)
+
+                  cookieJar.seedGuestCookies(webId, csrf, currentRegion)
+                  onLog("Сессия [$currentRegion] web_id=$webId -> прогрев /explore")
+
+                  try {
+                      val warmupReq = Request.Builder()
+                          .url("https://www.tiktok.com/explore")
+                          .header("User-Agent", USER_AGENT)
+                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+                          .header("Accept-Language", languageForRegion(currentRegion))
+                          .header("Upgrade-Insecure-Requests", "1")
+                          .build()
+
+                      httpClient.newCall(warmupReq).execute().use { resp ->
+                          resp.body?.string()
+                          val cookies = cookieJar.getCookieMap()
+                          onLog(
+                              "Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=${cookies.containsKey("msToken")}"
+                          )
+                      }
+                  } catch (e: Exception) {
+                      onLog("Ошибка прогрева: ${e.javaClass.simpleName}: ${e.message}")
+                  }
+              }
+
+              private fun buildApiUrl(region: String, categoryType: String, count: Int, cursor: Int): HttpUrl? {
+                  val base = "https://www.tiktok.com/api/explore/item_list/".toHttpUrlOrNull() ?: return null
+                  val cookies = cookieJar.getCookieMap()
+                  val reg = region.uppercase()
+                  val builder = base.newBuilder()
+                      .addQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
+                      .addQueryParameter("aid", "1988")
+                      .addQueryParameter("app_language", appLangForRegion(reg))
+                      .addQueryParameter("app_name", "tiktok_web")
+                      .addQueryParameter("browser_language", languageForRegion(reg).substringBefore(","))
+                      .addQueryParameter("browser_name", "Mozilla")
+                      .addQueryParameter("browser_online", "true")
+                      .addQueryParameter("browser_platform", "Win32")
+                      .addQueryParameter("browser_version", BROWSER_VERSION)
+                      .addQueryParameter("categoryType", categoryType)
+                      .addQueryParameter("channel", "tiktok_web")
+                      .addQueryParameter("cookie_enabled", "true")
+                      .addQueryParameter("count", count.toString())
+                      .addQueryParameter("cursor", cursor.toString())
+                      .addQueryParameter("data_collection_enabled", "true")
+                      .addQueryParameter("device_id", webId)
+                      .addQueryParameter("device_platform", "web_pc")
+                      .addQueryParameter("focus_state", "true")
+                      .addQueryParameter("from_page", "explore")
+                      .addQueryParameter("history_len", "2")
+                      .addQueryParameter("is_fullscreen", "false")
+                      .addQueryParameter("is_page_visible", "true")
+                      .addQueryParameter("language", appLangForRegion(reg))
+                      .addQueryParameter("odinId", webId)
+                      .addQueryParameter("os", "windows")
+                      .addQueryParameter("priority_region", reg)
+                      .addQueryParameter("region", reg)
+                      .addQueryParameter("screen_height", "1080")
+                      .addQueryParameter("screen_width", "1920")
+                      .addQueryParameter("tz_name", tzForRegion(reg))
+                      .addQueryParameter("webcast_language", appLangForRegion(reg))
+
+                  val msToken = cookies["msToken"]
+                  if (!msToken.isNullOrBlank()) {
+                      builder.addQueryParameter("msToken", msToken)
+                  }
+                  return builder.build()
+              }
+
+              @Synchronized
+              fun fetchFeed(regionInput: String, cursor: Int, count: Int, forceNewSession: Boolean): FeedBatchResult {
+                  val targetRegion = regionInput.ifBlank { "US" }.uppercase()
                   if (forceNewSession || webId.isEmpty() || targetRegion != currentRegion) {
-                      sessionInfo = resetAndWarmup(targetRegion)
+                      createFreshSession(targetRegion)
                   }
 
-                  val categories = listOf("110", "111", "105")
-                  val uniqueNewItems = ArrayList<JSONObject>()
+                  val combos = listOf(
+                      Pair(targetRegion, "110"),
+                      Pair(targetRegion, "111"),
+                      Pair("GB", "110")
+                  )
+
                   var lastHttp = 0
+                  var lastTt = -1
                   var lastRawLen = 0
-                  var lastTtStatus = -1
-                  var hasMoreFromApi = false
-                  var nextCursorFromApi = cursor
                   var lastErr = ""
+                  var nextCursor = cursor
+                  var hasMore = false
+                  val freshItems = ArrayList<VideoItem>()
 
-                  for (cat in categories) {
-                      val cookies = cookieJar.getCookieMap()
-                      val baseHttpUrl = "https://www.tiktok.com/api/explore/item_list/".toHttpUrlOrNull() ?: continue
-                      val urlBuilder = baseHttpUrl.newBuilder()
-                          .addQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
-                          .addQueryParameter("aid", "1988")
-                          .addQueryParameter("app_language", appLangForRegion(targetRegion))
-                          .addQueryParameter("app_name", "tiktok_web")
-                          .addQueryParameter("browser_language", languageForRegion(targetRegion).substringBefore(","))
-                          .addQueryParameter("browser_name", "Mozilla")
-                          .addQueryParameter("browser_online", "true")
-                          .addQueryParameter("browser_platform", "Linux armv8l")
-                          .addQueryParameter("browser_version", USER_AGENT.removePrefix("Mozilla/"))
-                          .addQueryParameter("categoryType", cat)
-                          .addQueryParameter("channel", "tiktok_web")
-                          .addQueryParameter("cookie_enabled", "true")
-                          .addQueryParameter("count", count.toString())
-                          .addQueryParameter("cursor", cursor.toString())
-                          .addQueryParameter("data_collection_enabled", "true")
-                          .addQueryParameter("device_id", webId)
-                          .addQueryParameter("device_platform", "web_pc")
-                          .addQueryParameter("focus_state", "true")
-                          .addQueryParameter("from_page", "explore")
-                          .addQueryParameter("history_len", "2")
-                          .addQueryParameter("is_fullscreen", "false")
-                          .addQueryParameter("is_page_visible", "true")
-                          .addQueryParameter("language", appLangForRegion(targetRegion))
-                          .addQueryParameter("odinId", webId)
-                          .addQueryParameter("os", "android")
-                          .addQueryParameter("priority_region", targetRegion)
-                          .addQueryParameter("region", targetRegion)
-                          .addQueryParameter("screen_height", "915")
-                          .addQueryParameter("screen_width", "412")
-                          .addQueryParameter("tz_name", tzForRegion(targetRegion))
-                          .addQueryParameter("webcast_language", appLangForRegion(targetRegion))
+                  for ((reg, cat) in combos) {
+                      val url = buildApiUrl(reg, cat, count, cursor) ?: continue
+                      onLog("Запрос item_list reg=$reg cat=$cat cursor=$cursor")
 
-                      val msToken = cookies["msToken"]
-                      if (!msToken.isNullOrBlank()) {
-                          urlBuilder.addQueryParameter("msToken", msToken)
-                      }
-
-                      onLog("Запрос item_list region=$targetRegion cat=$cat cursor=$cursor")
                       try {
                           val req = Request.Builder()
-                              .url(urlBuilder.build())
+                              .url(url)
                               .header("User-Agent", USER_AGENT)
                               .header("Accept", "application/json, text/plain, */*")
-                              .header("Accept-Language", languageForRegion(targetRegion))
+                              .header("Accept-Language", languageForRegion(reg))
                               .header("Referer", "https://www.tiktok.com/explore")
                               .header("Origin", "https://www.tiktok.com")
                               .build()
 
-                          client.newCall(req).execute().use { resp ->
+                          httpClient.newCall(req).execute().use { resp ->
                               lastHttp = resp.code
-                              val bodyText = resp.body?.string() ?: ""
-                              lastRawLen = bodyText.length
-                              if (bodyText.isNotEmpty()) {
-                                  val parsed = parseItems(bodyText, cursor)
-                                  lastTtStatus = parsed.ttStatus
-                                  hasMoreFromApi = parsed.hasMore
-                                  nextCursorFromApi = parsed.nextCursor
-                                  var catAdded = 0
-                                  for (it in parsed.items) {
-                                      val id = it.optString("id")
-                                      if (id.isNotEmpty() && !seenIds.contains(id)) {
-                                          seenIds.add(id)
-                                          uniqueNewItems.add(it)
-                                          catAdded++
+                              val body = resp.body?.string() ?: ""
+                              lastRawLen = body.length
+
+                              if (body.isNotEmpty()) {
+                                  val parsed = parseFeedJson(body, cursor)
+                                  lastTt = parsed.ttStatus
+                                  hasMore = parsed.hasMore
+                                  nextCursor = parsed.nextCursor
+
+                                  var addedInCombo = 0
+                                  for (item in parsed.items) {
+                                      if (!seenIds.contains(item.id)) {
+                                          seenIds.add(item.id)
+                                          freshItems.add(item)
+                                          addedInCombo++
                                       }
                                   }
-                                  onLog("cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, tt=$lastTtStatus, new=$catAdded")
+                                  onLog("reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, tt=$lastTt, новых=$addedInCombo")
                               } else {
-                                  onLog("cat=$cat -> HTTP $lastHttp, пустое тело (0B)")
+                                  onLog("reg=$reg cat=$cat -> HTTP $lastHttp, пустой ответ (0B)")
                               }
                           }
                       } catch (e: Exception) {
-                          lastErr = "${e.javaClass.simpleName}: ${e.message}"
-                          onLog("cat=$cat ошибка: $lastErr")
+                          lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""}"
+                          onLog("reg=$reg cat=$cat ошибка: $lastErr")
                       }
 
-                      if (uniqueNewItems.isNotEmpty()) break
+                      if (freshItems.isNotEmpty()) break
                   }
 
-                  val outArray = JSONArray()
-                  for (it in uniqueNewItems) outArray.put(it)
-
-                  val hasRealMore = uniqueNewItems.isNotEmpty() && (hasMoreFromApi || nextCursorFromApi > cursor)
-                  val computedNextCursor = if (uniqueNewItems.isNotEmpty()) {
-                      if (nextCursorFromApi > cursor) nextCursorFromApi else cursor + uniqueNewItems.size
-                  } else {
-                      cursor
+                  if (freshItems.isNotEmpty() && nextCursor <= cursor) {
+                      nextCursor = cursor + freshItems.size
                   }
 
-                  val result = JSONObject()
-                  result.put("ok", true)
-                  result.put("region", targetRegion)
-                  result.put("cursor", cursor)
-                  result.put("next_cursor", computedNextCursor)
-                  result.put("has_more", hasRealMore)
-                  result.put("http_status", lastHttp)
-                  result.put("raw_len", lastRawLen)
-                  result.put("tt_status", lastTtStatus)
-                  result.put("live_fetched", uniqueNewItems.size)
-                  result.put("seen_total", seenIds.size)
-                  result.put("err", lastErr)
-                  if (sessionInfo != null) {
-                      result.put("session", sessionInfo)
-                  }
-                  result.put("items", outArray)
-                  return result.toString()
+                  return FeedBatchResult(
+                      items = freshItems,
+                      nextCursor = nextCursor,
+                      hasMore = hasMore && freshItems.isNotEmpty(),
+                      httpStatus = lastHttp,
+                      ttStatus = lastTt,
+                      rawLen = lastRawLen,
+                      err = lastErr
+                  )
               }
 
-              fun interceptStream(request: WebResourceRequest): WebResourceResponse? {
-                  val uri: Uri = request.url
-                  if (uri.host != "local.tt" || uri.path != "/stream") return null
-                  val videoUrl = uri.getQueryParameter("u") ?: return null
-                  if (!videoUrl.startsWith("http")) return null
+              fun downloadVideoToCache(item: VideoItem): File? {
+                  val safeName = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".mp4"
+                  val targetFile = File(cacheDir, safeName)
+                  if (targetFile.exists() && targetFile.length() > 1024L) {
+                      return targetFile
+                  }
 
+                  val tmpFile = File(cacheDir, "$safeName.tmp")
                   return try {
-                      val rangeHeader = request.requestHeaders["Range"] ?: "bytes=0-"
-                      val okReq = Request.Builder()
-                          .url(videoUrl)
+                      val req = Request.Builder()
+                          .url(item.url)
                           .header("User-Agent", USER_AGENT)
                           .header("Referer", "https://www.tiktok.com/")
                           .header("Origin", "https://www.tiktok.com")
                           .header("Accept", "*/*")
-                          .header("Range", rangeHeader)
                           .build()
 
-                      val resp = client.newCall(okReq).execute()
-                      val rawCtype = resp.header("Content-Type") ?: "video/mp4"
-                      val mime = if (rawCtype.contains("video", ignoreCase = true)) {
-                          rawCtype.substringBefore(";").trim()
-                      } else {
-                          "video/mp4"
+                      httpClient.newCall(req).execute().use { resp ->
+                          if (!resp.isSuccessful) {
+                              onLog("Видео ${item.id}: HTTP ${resp.code}")
+                              return null
+                          }
+                          val ctype = (resp.header("Content-Type") ?: "").lowercase()
+                          if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                              onLog("Видео ${item.id}: неверный Content-Type ($ctype)")
+                              return null
+                          }
+
+                          val body = resp.body ?: return null
+                          var total = 0L
+                          FileOutputStream(tmpFile).use { out ->
+                              body.byteStream().use { inp ->
+                                  val buf = ByteArray(65536)
+                                  while (true) {
+                                      val read = inp.read(buf)
+                                      if (read <= 0) break
+                                      total += read
+                                      if (total > MAX_VIDEO_BYTES) {
+                                          onLog("Видео ${item.id}: превышен лимит 15 МБ")
+                                          tmpFile.delete()
+                                          return null
+                                      }
+                                      out.write(buf, 0, read)
+                                  }
+                              }
+                          }
+
+                          if (total < 1024L) {
+                              tmpFile.delete()
+                              onLog("Видео ${item.id}: пустой/короткий файл (${total}B)")
+                              return null
+                          }
+
+                          if (targetFile.exists()) targetFile.delete()
+                          tmpFile.renameTo(targetFile)
+                          onLog("Видео ${item.id}: готово (${total / 1024} КБ)")
+                          targetFile
                       }
-
-                      val headers = HashMap<String, String>()
-                      headers["Access-Control-Allow-Origin"] = "*"
-                      headers["Accept-Ranges"] = resp.header("Accept-Ranges") ?: "bytes"
-                      resp.header("Content-Length")?.let { headers["Content-Length"] = it }
-                      resp.header("Content-Range")?.let { headers["Content-Range"] = it }
-
-                      val status = if (resp.code in 200..299) resp.code else 200
-                      val reason = if (status == 206) "Partial Content" else "OK"
-                      val bodyStream = resp.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0))
-
-                      WebResourceResponse(mime, null, status, reason, headers, bodyStream)
                   } catch (e: Exception) {
-                      WebResourceResponse(
-                          "text/plain",
-                          "UTF-8",
-                          502,
-                          "Bad Gateway",
-                          mapOf("Access-Control-Allow-Origin" to "*"),
-                          ByteArrayInputStream((e.message ?: "stream_error").toByteArray())
-                      )
+                      tmpFile.delete()
+                      onLog("Ошибка загрузки ${item.id}: ${e.javaClass.simpleName}: ${e.message}")
+                      null
                   }
               }
 
-              private data class ParsedFeed(
+              private data class ParsedPayload(
                   val ttStatus: Int,
                   val hasMore: Boolean,
                   val nextCursor: Int,
-                  val items: List<JSONObject>
+                  val items: List<VideoItem>
               )
 
-              private fun parseItems(raw: String, currentCursor: Int): ParsedFeed {
-                  val list = ArrayList<JSONObject>()
+              private fun parseFeedJson(raw: String, currentCursor: Int): ParsedPayload {
+                  val out = ArrayList<VideoItem>()
                   var ttStatus = -1
                   var hasMore = false
                   var nextCursor = currentCursor
+
                   try {
                       val root = JSONObject(raw)
                       ttStatus = root.optInt("statusCode", root.optInt("status_code", -1))
                       hasMore = root.optBoolean("hasMore", root.optBoolean("has_more", false))
                       nextCursor = root.optInt("cursor", currentCursor)
+
                       val arr = root.optJSONArray("itemList")
                           ?: root.optJSONArray("aweme_list")
-                          ?: return ParsedFeed(ttStatus, false, currentCursor, list)
+                          ?: return ParsedPayload(ttStatus, false, currentCursor, out)
 
                       for (i in 0 until arr.length()) {
                           val entry = arr.optJSONObject(i) ?: continue
-                          val id = entry.optString("id", entry.optString("aweme_id", "")).trim()
-                          if (id.isEmpty()) continue
-                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(110)
+                          val vid = entry.optString("id", entry.optString("aweme_id", "")).trim()
+                          if (vid.isEmpty()) continue
+
+                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(100)
                           val authorObj = entry.optJSONObject("author")
                           val author = authorObj?.optString("uniqueId")
                               ?.takeIf { it.isNotBlank() }
@@ -520,36 +551,30 @@ jobs:
                               ?: "guest"
 
                           val videoObj = entry.optJSONObject("video") ?: continue
-                          var url = extractUrlFromPlayAddr(videoObj.opt("playAddr") ?: videoObj.opt("play_addr"))
+                          var videoUrl = extractPlayUrl(videoObj.opt("playAddr") ?: videoObj.opt("play_addr"))
 
-                          if (url.isEmpty()) {
+                          if (videoUrl.isEmpty()) {
                               val bitrates = videoObj.optJSONArray("bitrateInfo")
                               if (bitrates != null) {
                                   for (b in 0 until bitrates.length()) {
                                       val br = bitrates.optJSONObject(b) ?: continue
-                                      url = extractUrlFromPlayAddr(br.opt("PlayAddr") ?: br.opt("play_addr"))
-                                      if (url.isNotEmpty()) break
+                                      videoUrl = extractPlayUrl(br.opt("PlayAddr") ?: br.opt("play_addr"))
+                                      if (videoUrl.isNotEmpty()) break
                                   }
                               }
                           }
 
-                          if (url.isNotEmpty()) {
-                              val encoded = URLEncoder.encode(url, "UTF-8")
-                              val item = JSONObject()
-                              item.put("id", id)
-                              item.put("author", author)
-                              item.put("title", desc)
-                              item.put("url", url)
-                              item.put("proxy_url", "https://local.tt/stream?u=$encoded")
-                              list.add(item)
+                          if (videoUrl.isNotEmpty()) {
+                              out.add(VideoItem(vid, author, desc, videoUrl))
                           }
                       }
                   } catch (_: Exception) {
                   }
-                  return ParsedFeed(ttStatus, hasMore, nextCursor, list)
+
+                  return ParsedPayload(ttStatus, hasMore, nextCursor, out)
               }
 
-              private fun extractUrlFromPlayAddr(node: Any?): String {
+              private fun extractPlayUrl(node: Any?): String {
                   if (node is String && node.startsWith("http")) return node
                   if (node is JSONObject) {
                       val urls = node.optJSONArray("urlList")
@@ -570,19 +595,19 @@ jobs:
                   "GB" -> "en-GB,en;q=0.9"
                   "DE" -> "de-DE,de;q=0.9,en;q=0.8"
                   "PL" -> "pl-PL,pl;q=0.9,en;q=0.8"
+                  "KZ" -> "ru-KZ,ru;q=0.9,kk;q=0.8,en;q=0.7"
                   "JP" -> "ja-JP,ja;q=0.9,en;q=0.8"
                   "BR" -> "pt-BR,pt;q=0.9,en;q=0.8"
-                  "KZ" -> "ru-KZ,ru;q=0.9,kk;q=0.8,en;q=0.7"
-                  else -> "en-US,en;q=0.9"
+                  else -> "en-US,en;q=0.9,ru;q=0.8"
               }
 
               private fun appLangForRegion(region: String): String = when (region) {
                   "UA" -> "uk"
                   "DE" -> "de"
                   "PL" -> "pl"
+                  "KZ" -> "ru"
                   "JP" -> "ja"
                   "BR" -> "pt"
-                  "KZ" -> "ru"
                   else -> "en"
               }
 
@@ -591,9 +616,9 @@ jobs:
                   "GB" -> "Europe/London"
                   "DE" -> "Europe/Berlin"
                   "PL" -> "Europe/Warsaw"
+                  "KZ" -> "Asia/Almaty"
                   "JP" -> "Asia/Tokyo"
                   "BR" -> "America/Sao_Paulo"
-                  "KZ" -> "Asia/Almaty"
                   else -> "America/New_York"
               }
           }
@@ -602,610 +627,476 @@ jobs:
           write_file("app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt", """
           package com.flvmefrkr.tiktokfeed
 
-          import android.annotation.SuppressLint
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
           import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
-          import android.webkit.CookieManager
-          import android.webkit.JavascriptInterface
-          import android.webkit.WebChromeClient
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebResourceResponse
-          import android.webkit.WebSettings
-          import android.webkit.WebView
-          import android.webkit.WebViewClient
+          import android.text.method.ScrollingMovementMethod
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+          import android.widget.VideoView
           import androidx.appcompat.app.AppCompatActivity
-          import org.json.JSONArray
-          import org.json.JSONObject
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
           import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicBoolean
 
           class MainActivity : AppCompatActivity() {
 
-              private lateinit var webView: WebView
-              private val ioExecutor = Executors.newCachedThreadPool()
-              private val engine = TikTokGuestEngine { msg -> pushLogToJs(msg) }
+              private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
+              private val ioPool = Executors.newCachedThreadPool()
+              private val isFetching = AtomicBoolean(false)
 
-              private fun pushLogToJs(message: String) {
-                  runOnUiThread {
-                      if (!::webView.isInitialized) return@runOnUiThread
-                      val quoted = JSONObject.quote(message)
-                      webView.evaluateJavascript("window.__onNativeLog && window.__onNativeLog($quoted);", null)
-                  }
-              }
+              private lateinit var engine: TikTokGuestEngine
+              private lateinit var statusView: TextView
+              private lateinit var counterView: TextView
+              private lateinit var regionSpinner: Spinner
+              private lateinit var videoView: VideoView
+              private lateinit var authorView: TextView
+              private lateinit var titleView: TextView
+              private lateinit var logsView: TextView
+              private lateinit var btnPrev: Button
+              private lateinit var btnNext: Button
+              private lateinit var btnNewSession: Button
+              private lateinit var btnCopyLogs: Button
 
-              inner class NativeBridge {
-                  @JavascriptInterface
-                  fun log(msg: String) {
-                      pushLogToJs(msg)
-                  }
+              private val items = ArrayList<VideoItem>()
+              private var currentIndex = -1
+              private var cursor = 0
+              private var hasMore = false
+              private var userSelectedRegionOnce = false
+              private val logBuilder = StringBuilder()
 
-                  @JavascriptInterface
-                  fun requestFeed(requestId: String, region: String, cursor: Int, count: Int, forceNewSession: Boolean) {
-                      ioExecutor.execute {
-                          val jsonResult = try {
-                              engine.fetchFeed(region, cursor, count, forceNewSession)
-                          } catch (e: Exception) {
-                              JSONObject().apply {
-                                  put("ok", false)
-                                  put("err", "${e.javaClass.simpleName}: ${e.message ?: ""}")
-                                  put("items", JSONArray())
-                                  put("has_more", false)
-                              }.toString()
-                          }
-                          runOnUiThread {
-                              if (!::webView.isInitialized) return@runOnUiThread
-                              val quotedReqId = JSONObject.quote(requestId)
-                              val quotedJson = JSONObject.quote(jsonResult)
-                              webView.evaluateJavascript(
-                                  "window.__onNativeFeed && window.__onNativeFeed($quotedReqId, $quotedJson);",
-                                  null
-                              )
-                          }
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun cardBg(colorHex: String, radiusDp: Int, strokeHex: String? = null): GradientDrawable {
+                  return GradientDrawable().apply {
+                      setColor(Color.parseColor(colorHex))
+                      cornerRadius = dp(radiusDp).toFloat()
+                      if (strokeHex != null) {
+                          setStroke(dp(1), Color.parseColor(strokeHex))
                       }
                   }
               }
 
-              @SuppressLint("SetJavaScriptEnabled")
+              private fun appendLog(line: String) {
+                  val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+                  runOnUiThread {
+                      if (!::logsView.isInitialized) return@runOnUiThread
+                      logBuilder.append("[").append(ts).append("] ").append(line).append("\n")
+                      val text = logBuilder.toString()
+                      if (text.length > 18000) {
+                          logBuilder.delete(0, text.length - 14000)
+                      }
+                      logsView.text = logBuilder.toString()
+                  }
+              }
+
+              private fun updateCounter() {
+                  val pos = if (currentIndex >= 0 && items.isNotEmpty()) currentIndex + 1 else 0
+                  counterView.text = "$pos / ${items.size}"
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
                   window.statusBarColor = Color.parseColor("#0e1015")
                   window.navigationBarColor = Color.parseColor("#0e1015")
 
-                  webView = WebView(this).apply {
+                  val videoCacheDir = File(cacheDir, "tt_videos")
+                  engine = TikTokGuestEngine(videoCacheDir) { msg -> appendLog(msg) }
+
+                  val rootScroll = ScrollView(this).apply {
                       setBackgroundColor(Color.parseColor("#0e1015"))
-                      settings.javaScriptEnabled = true
-                      settings.domStorageEnabled = true
-                      settings.mediaPlaybackRequiresUserGesture = false
-                      settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                      settings.userAgentString = TikTokGuestEngine.USER_AGENT
-
-                      addJavascriptInterface(NativeBridge(), "AndroidNative")
-
-                      webViewClient = object : WebViewClient() {
-                          override fun onPageFinished(view: WebView?, url: String?) {
-                              super.onPageFinished(view, url)
-                              pushLogToJs("WebView загружен, мост AndroidNative готов")
-                              view?.evaluateJavascript("window.__startApp && window.__startApp();", null)
-                          }
-
-                          override fun shouldInterceptRequest(
-                              view: WebView?,
-                              request: WebResourceRequest?
-                          ): WebResourceResponse? {
-                              if (request != null) {
-                                  val intercepted = engine.interceptStream(request)
-                                  if (intercepted != null) return intercepted
-                              }
-                              return super.shouldInterceptRequest(view, request)
-                          }
-                      }
-                      webChromeClient = WebChromeClient()
+                      isFillViewport = true
+                      setPadding(dp(12), dp(14), dp(12), dp(16))
                   }
 
-                  CookieManager.getInstance().setAcceptCookie(true)
-                  CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+                  val mainCard = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg("#171a22", 18, "#2b3140")
+                      setPadding(dp(12), dp(12), dp(12), dp(12))
+                  }
 
-                  setContentView(webView)
-                  val html = assets.open("index.html").bufferedReader().use { it.readText() }
-                  webView.loadDataWithBaseURL("https://local.tt/", html, "text/html", "UTF-8", null)
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  val titleApp = TextView(this).apply {
+                      text = "TT Guest Native"
+                      textSize = 17f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#f4f6fa"))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  regionSpinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          regions
+                      )
+                      background = cardBg("#212633", 14, "#2b3140")
+                      setPadding(dp(8), dp(2), dp(8), dp(2))
+                  }
+
+                  counterView = TextView(this).apply {
+                      text = "0 / 0"
+                      textSize = 12f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#212633", 14, "#2b3140")
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  topBar.addView(titleApp)
+                  topBar.addView(regionSpinner)
+                  topBar.addView(counterView)
+
+                  statusView = TextView(this).apply {
+                      text = "Инициализация нативной сессии..."
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#9aa3b2"))
+                      setPadding(0, dp(6), 0, dp(8))
+                  }
+
+                  val playerBox = FrameLayout(this).apply {
+                      background = cardBg("#07090d", 14, "#2b3140")
+                      clipToOutline = true
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          dp(340)
+                      )
+                  }
+
+                  videoView = VideoView(this).apply {
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          Gravity.CENTER
+                      )
+                  }
+
+                  val overlayBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#aa07090d"))
+                      setPadding(dp(12), dp(8), dp(12), dp(10))
+                      layoutParams = FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM
+                      )
+                  }
+
+                  authorView = TextView(this).apply {
+                      text = "@guest"
+                      textSize = 13f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                  }
+
+                  titleView = TextView(this).apply {
+                      text = "Ожидание потока TikTok..."
+                      textSize = 12.5f
+                      setTextColor(Color.parseColor("#f3f5fa"))
+                      maxLines = 2
+                  }
+
+                  overlayBox.addView(authorView)
+                  overlayBox.addView(titleView)
+                  playerBox.addView(videoView)
+                  playerBox.addView(overlayBox)
+
+                  val controlsRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(10)
+                      layoutParams = lp
+                  }
+
+                  btnPrev = Button(this).apply {
+                      text = "↑"
+                      textSize = 14f
+                      setTextColor(Color.parseColor("#f4f6fa"))
+                      background = cardBg("#212633", 12, "#2b3140")
+                      layoutParams = LinearLayout.LayoutParams(dp(52), dp(46))
+                  }
+
+                  btnNext = Button(this).apply {
+                      text = "Следующее ↓"
+                      textSize = 14f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#fe2c55", 12)
+                      val lp = LinearLayout.LayoutParams(0, dp(46), 1f)
+                      lp.leftMargin = dp(7)
+                      lp.rightMargin = dp(7)
+                      layoutParams = lp
+                  }
+
+                  btnNewSession = Button(this).apply {
+                      text = "↻"
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#f4f6fa"))
+                      background = cardBg("#212633", 12, "#2b3140")
+                      layoutParams = LinearLayout.LayoutParams(dp(52), dp(46))
+                  }
+
+                  controlsRow.addView(btnPrev)
+                  controlsRow.addView(btnNext)
+                  controlsRow.addView(btnNewSession)
+
+                  val logsCard = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = cardBg("#10131a", 12, "#2b3140")
+                      setPadding(dp(10), dp(10), dp(10), dp(10))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(10)
+                      layoutParams = lp
+                  }
+
+                  val logsHeader = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+
+                  val logsLabel = TextView(this).apply {
+                      text = "ЛОГИ НАТИВНОЙ СЕССИИ"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#9aa3b2"))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  btnCopyLogs = Button(this).apply {
+                      text = "Копировать"
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#212633", 8, "#2b3140")
+                      setPadding(dp(10), dp(4), dp(10), dp(4))
+                      minHeight = 0
+                      minimumHeight = 0
+                  }
+
+                  logsHeader.addView(logsLabel)
+                  logsHeader.addView(btnCopyLogs)
+
+                  logsView = TextView(this).apply {
+                      textSize = 11f
+                      setTextColor(Color.parseColor("#d7dfec"))
+                      movementMethod = ScrollingMovementMethod()
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          dp(150)
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  logsCard.addView(logsHeader)
+                  logsCard.addView(logsView)
+
+                  mainCard.addView(topBar)
+                  mainCard.addView(statusView)
+                  mainCard.addView(playerBox)
+                  mainCard.addView(controlsRow)
+                  mainCard.addView(logsCard)
+
+                  rootScroll.addView(mainCard)
+                  setContentView(rootScroll)
+
+                  videoView.setOnPreparedListener { mp ->
+                      mp.isLooping = false
+                      mp.start()
+                  }
+
+                  videoView.setOnCompletionListener {
+                      playNext()
+                  }
+
+                  videoView.setOnErrorListener { _, what, extra ->
+                      appendLog("Ошибка воспроизведения VideoView ($what/$extra)")
+                      statusView.text = "Ошибка плеера — жми «Следующее ↓»"
+                      true
+                  }
+
+                  regionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          val chosen = regions[position]
+                          if (!userSelectedRegionOnce) {
+                              userSelectedRegionOnce = true
+                              loadBatch(reset = true, forceNewSession = true)
+                              return
+                          }
+                          appendLog("Выбран регион $chosen — новая гостевая сессия")
+                          loadBatch(reset = true, forceNewSession = true)
+                      }
+
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
+
+                  btnNewSession.setOnClickListener {
+                      loadBatch(reset = true, forceNewSession = true)
+                  }
+
+                  btnNext.setOnClickListener {
+                      playNext()
+                  }
+
+                  btnPrev.setOnClickListener {
+                      if (currentIndex > 0) {
+                          playIndex(currentIndex - 1)
+                      }
+                  }
+
+                  btnCopyLogs.setOnClickListener {
+                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("tt_native_logs", logBuilder.toString()))
+                      Toast.makeText(this, "Логи скопированы", Toast.LENGTH_SHORT).show()
+                  }
               }
 
-              override fun onBackPressed() {
-                  if (::webView.isInitialized && webView.canGoBack()) {
-                      webView.goBack()
+              private fun selectedRegion(): String {
+                  val pos = regionSpinner.selectedItemPosition
+                  return if (pos in regions.indices) regions[pos] else "US"
+              }
+
+              private fun loadBatch(reset: Boolean, forceNewSession: Boolean) {
+                  if (!isFetching.compareAndSet(false, true)) {
+                      appendLog("Загрузка уже идёт...")
+                      return
+                  }
+
+                  val region = selectedRegion()
+                  if (reset) {
+                      items.clear()
+                      currentIndex = -1
+                      cursor = 0
+                      hasMore = false
+                      updateCounter()
+                  }
+
+                  runOnUiThread {
+                      statusView.text = if (forceNewSession) {
+                          "Создание гостевой сессии [$region]..."
+                      } else {
+                          "Загрузка ленты [$region] cursor=$cursor..."
+                      }
+                  }
+
+                  ioPool.execute {
+                      try {
+                          val batch = engine.fetchFeed(
+                              regionInput = region,
+                              cursor = cursor,
+                              count = 12,
+                              forceNewSession = forceNewSession
+                          )
+
+                          cursor = batch.nextCursor
+                          hasMore = batch.hasMore
+
+                          val prepared = ArrayList<Pair<VideoItem, File>>()
+                          for (vid in batch.items) {
+                              val file = engine.downloadVideoToCache(vid)
+                              if (file != null) {
+                                  prepared.add(Pair(vid, file))
+                                  if (prepared.size >= 3) break
+                              }
+                          }
+
+                          runOnUiThread {
+                              val startAt = items.size
+                              for ((vid, _) in prepared) {
+                                  items.add(vid)
+                              }
+                              updateCounter()
+
+                              if (prepared.isNotEmpty()) {
+                                  if (reset || currentIndex < 0) {
+                                      playIndex(startAt)
+                                  } else {
+                                      statusView.text = "Подгружено видео: +${prepared.size}"
+                                  }
+                              } else {
+                                  statusView.text = if (batch.err.isNotEmpty()) {
+                                      "Ошибка: ${batch.err}"
+                                  } else {
+                                      "Нет готовых видео (HTTP ${batch.httpStatus}, tt=${batch.ttStatus})"
+                                  }
+                              }
+                          }
+                      } finally {
+                          isFetching.set(false)
+                      }
+                  }
+              }
+
+              private fun playNext() {
+                  if (currentIndex + 1 < items.size) {
+                      playIndex(currentIndex + 1)
+                  } else if (hasMore) {
+                      loadBatch(reset = false, forceNewSession = false)
                   } else {
-                      super.onBackPressed()
+                      statusView.text = "Новых роликов нет — жми ↻ или смени регион"
+                  }
+              }
+
+              private fun playIndex(index: Int) {
+                  if (index !in items.indices) return
+                  currentIndex = index
+                  updateCounter()
+
+                  val item = items[index]
+                  authorView.text = "@${item.author}"
+                  titleView.text = item.title
+                  statusView.text = "[${selectedRegion()}] Ролик #${index + 1}"
+
+                  val safeName = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".mp4"
+                  val localFile = File(File(cacheDir, "tt_videos"), safeName)
+                  if (localFile.exists() && localFile.length() > 1024L) {
+                      appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
+                      videoView.setVideoPath(localFile.absolutePath)
+                      videoView.start()
+                  } else {
+                      appendLog("Файл для ${item.id} не найден в кэше")
+                      statusView.text = "Файл видео не найден"
                   }
               }
 
               override fun onDestroy() {
                   super.onDestroy()
-                  ioExecutor.shutdownNow()
+                  videoView.stopPlayback()
+                  ioPool.shutdownNow()
               }
           }
-          """)
-
-          write_file("app/src/main/assets/index.html", """
-          <!DOCTYPE html>
-          <html lang="ru">
-          <head>
-            <meta charset="UTF-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-            <title>TikTok Guest Feed</title>
-            <style>
-              :root {
-                --bg: #0e1015;
-                --card: #171a22;
-                --card-2: #212633;
-                --text: #f4f6fa;
-                --muted: #9aa3b2;
-                --accent: #fe2c55;
-                --ok: #25f4ee;
-                --border: #2b3140;
-              }
-              * { box-sizing: border-box; }
-              body {
-                margin: 0;
-                min-height: 100dvh;
-                font-family: system-ui, -apple-system, sans-serif;
-                background: var(--bg);
-                color: var(--text);
-                padding: max(10px, env(safe-area-inset-top)) 10px max(14px, env(safe-area-inset-bottom));
-                display: flex;
-                justify-content: center;
-                align-items: flex-start;
-              }
-              .app {
-                width: 100%;
-                max-width: 520px;
-                background: var(--card);
-                border: 1px solid var(--border);
-                border-radius: 18px;
-                padding: 12px;
-                transform-origin: center bottom;
-              }
-              @keyframes jump {
-                0%   { transform: translateY(0) scale(1, 1); }
-                20%  { transform: translateY(4px) scale(1.02, 0.96); }
-                55%  { transform: translateY(-16px) scale(0.985, 1.02); }
-                80%  { transform: translateY(2px) scale(1.01, 0.99); }
-                100% { transform: translateY(0) scale(1, 1); }
-              }
-              .jump { animation: jump 0.42s cubic-bezier(0.22, 1, 0.36, 1); }
-              .top {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                gap: 6px;
-                margin-bottom: 6px;
-              }
-              h1 { margin: 0; font-size: 16px; }
-              .badges { display: flex; gap: 6px; align-items: center; }
-              select.region-sel {
-                background: var(--card-2);
-                color: var(--ok);
-                border: 1px solid var(--border);
-                border-radius: 999px;
-                padding: 4px 10px;
-                font-size: 12px;
-                font-weight: 700;
-                outline: none;
-              }
-              .tag {
-                font-size: 11px;
-                padding: 4px 9px;
-                border-radius: 999px;
-                background: var(--card-2);
-                border: 1px solid var(--border);
-                color: var(--ok);
-              }
-              .status {
-                font-size: 12px;
-                color: var(--muted);
-                margin-bottom: 9px;
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
-              }
-              .stage {
-                position: relative;
-                width: 100%;
-                height: 53dvh;
-                max-height: 450px;
-                min-height: 270px;
-                border-radius: 14px;
-                overflow: hidden;
-                background: #07090d;
-                border: 1px solid var(--border);
-                margin-bottom: 10px;
-                touch-action: pan-x;
-              }
-              video {
-                width: 100%;
-                height: 100%;
-                object-fit: cover;
-                display: block;
-                background: #07090d;
-              }
-              .overlay {
-                position: absolute;
-                left: 0; right: 0; bottom: 0;
-                padding: 28px 12px 12px;
-                background: linear-gradient(to top, rgba(0,0,0,0.86), rgba(0,0,0,0));
-                pointer-events: none;
-              }
-              .author { font-size: 13px; font-weight: 700; color: var(--ok); margin-bottom: 3px; }
-              .caption {
-                font-size: 12.5px; line-height: 1.35; color: #f3f5fa;
-                display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-              }
-              .controls {
-                display: grid;
-                grid-template-columns: auto 1fr auto auto;
-                gap: 7px;
-                margin-bottom: 10px;
-              }
-              button {
-                border: 0; border-radius: 12px; padding: 11px 12px;
-                font-weight: 600; font-size: 13px; cursor: pointer;
-                color: #fff; background: var(--accent);
-              }
-              button.sec {
-                background: var(--card-2); color: var(--text); border: 1px solid var(--border);
-              }
-              .logs-box {
-                background: #10131a; border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px;
-              }
-              .logs-head {
-                display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;
-              }
-              .label { font-size: 11px; text-transform: uppercase; color: var(--muted); }
-              .copy-btn {
-                padding: 5px 10px; font-size: 11.5px; border-radius: 8px;
-                background: var(--card-2); color: var(--ok); border: 1px solid var(--border);
-              }
-              pre {
-                margin: 0; min-height: 76px; max-height: 165px; overflow: auto;
-                font-size: 11px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; color: #d7dfec;
-              }
-            </style>
-          </head>
-          <body>
-            <main class="app" id="appCard">
-              <div class="top">
-                <h1>TT Guest Feed</h1>
-                <div class="badges">
-                  <select class="region-sel" id="regionSelect" title="Регион рекомендаций">
-                    <option value="US">🇺🇸 US</option>
-                    <option value="UA">🇺🇦 UA</option>
-                    <option value="GB">🇬🇧 GB</option>
-                    <option value="DE">🇩🇪 DE</option>
-                    <option value="PL">🇵🇱 PL</option>
-                    <option value="KZ">🇰🇿 KZ</option>
-                    <option value="JP">🇯🇵 JP</option>
-                    <option value="BR">🇧🇷 BR</option>
-                  </select>
-                  <span class="tag" id="counterTag">0 / 0</span>
-                  <span class="tag" id="moreTag">wait</span>
-                </div>
-              </div>
-              <div class="status" id="status">Запуск интерфейса...</div>
-              <div class="stage" id="stage">
-                <video id="player" playsinline autoplay muted preload="auto"></video>
-                <div class="overlay">
-                  <div class="author" id="videoAuthor">@guest</div>
-                  <div class="caption" id="videoTitle">Ожидание ответа от TikTok...</div>
-                </div>
-              </div>
-              <div class="controls">
-                <button class="sec" id="btnPrev">↑</button>
-                <button id="btnNext">Следующее / Прыжок ↓</button>
-                <button class="sec" id="btnReload" title="Новая сессия">↻</button>
-                <button class="sec" id="btnMute">🔇</button>
-              </div>
-              <div class="logs-box">
-                <div class="logs-head">
-                  <span class="label">Логи гостевой сессии и потоков</span>
-                  <button class="copy-btn" id="btnCopy">Копировать</button>
-                </div>
-                <pre id="logsView"></pre>
-              </div>
-            </main>
-            <script>
-              const appCard = document.getElementById('appCard');
-              const regionSelect = document.getElementById('regionSelect');
-              const statusEl = document.getElementById('status');
-              const counterTag = document.getElementById('counterTag');
-              const moreTag = document.getElementById('moreTag');
-              const stage = document.getElementById('stage');
-              const player = document.getElementById('player');
-              const videoAuthor = document.getElementById('videoAuthor');
-              const videoTitle = document.getElementById('videoTitle');
-              const btnPrev = document.getElementById('btnPrev');
-              const btnNext = document.getElementById('btnNext');
-              const btnReload = document.getElementById('btnReload');
-              const btnMute = document.getElementById('btnMute');
-              const logsView = document.getElementById('logsView');
-              const btnCopy = document.getElementById('btnCopy');
-
-              const REGION_STORAGE_KEY = 'tt_native_region_v1';
-              const logLines = [];
-              const seenIds = new Set();
-              const pendingRequests = new Map();
-
-              let items = [];
-              let idx = 0;
-              let cursor = 0;
-              let hasMore = true;
-              let isFetching = false;
-              let startedOnce = false;
-              let useProxyMode = true;
-              let reqSeq = 0;
-
-              function addLog(msg) {
-                const time = new Date().toISOString().slice(11, 23);
-                logLines.push(`[${time}] ${msg}`);
-                if (logLines.length > 180) logLines.shift();
-                logsView.textContent = logLines.join('\n');
-                logsView.scrollTop = logsView.scrollHeight;
-              }
-
-              window.__onNativeLog = function(msg) {
-                addLog(msg);
-              };
-
-              function jump() {
-                appCard.classList.remove('jump');
-                void appCard.offsetWidth;
-                appCard.classList.add('jump');
-              }
-
-              function updateCounter() {
-                counterTag.textContent = `${items.length ? idx + 1 : 0} / ${items.length}`;
-                moreTag.textContent = hasMore ? 'more' : 'end';
-              }
-
-              window.__onNativeFeed = function(requestId, rawJson) {
-                const entry = pendingRequests.get(requestId);
-                if (!entry) return;
-                clearTimeout(entry.timer);
-                pendingRequests.delete(requestId);
-                try {
-                  entry.resolve(JSON.parse(rawJson));
-                } catch (e) {
-                  entry.resolve({ ok: false, err: e.message, items: [], has_more: false });
-                }
-              };
-
-              function callNativeFeed(region, cursorVal, countVal, forceNewSession) {
-                return new Promise((resolve) => {
-                  const reqId = 'req_' + (++reqSeq);
-                  const timer = setTimeout(() => {
-                    pendingRequests.delete(reqId);
-                    resolve({ ok: false, err: 'Таймаут моста 22с', items: [], has_more: false });
-                  }, 22000);
-                  pendingRequests.set(reqId, { resolve, timer });
-
-                  if (window.AndroidNative && window.AndroidNative.requestFeed) {
-                    window.AndroidNative.requestFeed(reqId, region, cursorVal, countVal, forceNewSession);
-                  } else {
-                    clearTimeout(timer);
-                    pendingRequests.delete(reqId);
-                    resolve({ ok: false, err: 'AndroidNative bridge недоступен', items: [], has_more: false });
-                  }
-                });
-              }
-
-              async function fetchMoreBatch(reset = false, forceNewSession = false) {
-                if (isFetching) {
-                  addLog('Запрос уже выполняется, подожди...');
-                  return false;
-                }
-                const region = regionSelect.value || 'US';
-
-                if (reset) {
-                  items = [];
-                  seenIds.clear();
-                  idx = 0;
-                  cursor = 0;
-                  hasMore = true;
-                  updateCounter();
-                }
-
-                isFetching = true;
-                statusEl.textContent = forceNewSession
-                  ? `Сессия [${region}] и загрузка...`
-                  : `Запрос [${region}] cursor=${cursor}...`;
-                addLog(`Старт запроса: region=${region}, cursor=${cursor}, newSession=${forceNewSession}`);
-
-                let added = 0;
-                try {
-                  const data = await callNativeFeed(region, cursor, 16, forceNewSession);
-                  hasMore = Boolean(data.has_more);
-
-                  if (data.session) {
-                    addLog(`Сессия [${data.session.region}]: web_id=${data.session.web_id}, ttwid=${data.session.has_ttwid}, msToken=${data.session.has_msToken}`);
-                  }
-                  addLog(`Итог API: http=${data.http_status}, raw=${data.raw_len}, tt=${data.tt_status}, live=${data.live_fetched}, has_more=${hasMore}${data.err ? ', err=' + data.err : ''}`);
-
-                  const batch = Array.isArray(data.items) ? data.items : [];
-                  for (const it of batch) {
-                    if (!it || !it.url) continue;
-                    const id = String(it.id).trim();
-                    if (!id || seenIds.has(id)) continue;
-                    seenIds.add(id);
-                    items.push({
-                      id,
-                      author: it.author || 'guest',
-                      title: it.title || `Video ${items.length + 1}`,
-                      url: it.url,
-                      proxy_url: it.proxy_url || ''
-                    });
-                    added++;
-                  }
-
-                  if (Number.isFinite(data.next_cursor)) {
-                    cursor = data.next_cursor;
-                  }
-                  updateCounter();
-
-                  if (added > 0 && (reset || player.paused || !player.src)) {
-                    await playAt(reset ? 0 : idx, false);
-                  } else if (!items.length) {
-                    statusEl.textContent = `Нет новых видео (${region}) — жми ↻ или смени регион`;
-                  } else if (added === 0 && !hasMore) {
-                    statusEl.textContent = 'Новых видео от сервера больше нет (has_more=false)';
-                  }
-                } catch (err) {
-                  statusEl.textContent = `Ошибка: ${err.message}`;
-                  addLog(`Ошибка JS: ${err.message}`);
-                } finally {
-                  isFetching = false;
-                  updateCounter();
-                }
-                return added > 0;
-              }
-
-              async function playAt(position, doJump = true) {
-                if (doJump) jump();
-                if (!items.length) return;
-
-                idx = Math.max(0, Math.min(position, items.length - 1));
-                updateCounter();
-
-                if (hasMore && items.length - idx <= 2 && !isFetching) {
-                  fetchMoreBatch(false, false);
-                }
-
-                const item = items[idx];
-                useProxyMode = true;
-                videoAuthor.textContent = `@${item.author}`;
-                videoTitle.textContent = item.title;
-                statusEl.textContent = `[${regionSelect.value}] Ролик #${idx + 1}`;
-
-                player.src = item.proxy_url || item.url;
-                player.load();
-                addLog(`Play [${idx + 1}/${items.length}] id=${item.id}`);
-
-                try {
-                  await player.play();
-                } catch (err) {
-                  addLog(`Autoplay: ${err.message}`);
-                }
-              }
-
-              player.addEventListener('error', async () => {
-                const item = items[idx];
-                if (!item) return;
-                if (useProxyMode && item.url) {
-                  useProxyMode = false;
-                  addLog(`Stream-мост вернул ошибку, пробую прямой CDN для ${item.id}`);
-                  player.src = item.url;
-                  player.load();
-                  try { await player.play(); } catch (_) {}
-                  return;
-                }
-                addLog(`Ошибка видео ${item.id}`);
-                statusEl.textContent = 'Ошибка ролика — жми «Следующее»';
-              });
-
-              player.addEventListener('ended', () => nextVideo(true));
-
-              async function nextVideo(doJump = true) {
-                if (!items.length) {
-                  await fetchMoreBatch(true, false);
-                  return;
-                }
-                if (idx + 1 < items.length) {
-                  await playAt(idx + 1, doJump);
-                } else if (hasMore) {
-                  const gotNew = await fetchMoreBatch(false, false);
-                  if (gotNew && idx + 1 < items.length) {
-                    await playAt(idx + 1, doJump);
-                  } else if (!gotNew) {
-                    statusEl.textContent = 'Больше новых роликов от сервера не поступило';
-                  }
-                } else {
-                  statusEl.textContent = 'Конец выдачи сервера для текущей сессии';
-                }
-              }
-
-              async function prevVideo() {
-                if (!items.length) return;
-                await playAt(idx > 0 ? idx - 1 : 0, true);
-              }
-
-              regionSelect.addEventListener('change', () => {
-                const reg = regionSelect.value;
-                localStorage.setItem(REGION_STORAGE_KEY, reg);
-                jump();
-                addLog(`Смена региона -> ${reg}`);
-                fetchMoreBatch(true, true);
-              });
-
-              btnNext.addEventListener('click', () => nextVideo(true));
-              btnPrev.addEventListener('click', () => prevVideo());
-              btnReload.addEventListener('click', () => {
-                jump();
-                fetchMoreBatch(true, true);
-              });
-
-              btnMute.addEventListener('click', () => {
-                player.muted = !player.muted;
-                btnMute.textContent = player.muted ? '🔇' : '🔊';
-              });
-
-              stage.addEventListener('click', () => {
-                if (player.paused) player.play().catch(() => {});
-                else player.pause();
-              });
-
-              let touchStartY = 0;
-              stage.addEventListener('touchstart', (e) => {
-                touchStartY = e.touches[0].clientY;
-              }, { passive: true });
-
-              stage.addEventListener('touchend', (e) => {
-                const dy = e.changedTouches[0].clientY - touchStartY;
-                if (Math.abs(dy) > 45) {
-                  if (dy < 0) nextVideo(true);
-                  else prevVideo();
-                }
-              }, { passive: true });
-
-              btnCopy.addEventListener('click', async () => {
-                const text = logsView.textContent;
-                try {
-                  await navigator.clipboard.writeText(text);
-                  btnCopy.textContent = 'Скопировано';
-                } catch (_) {
-                  const ta = document.createElement('textarea');
-                  ta.value = text;
-                  document.body.appendChild(ta);
-                  ta.select();
-                  document.execCommand('copy');
-                  ta.remove();
-                  btnCopy.textContent = 'Скопировано';
-                }
-                setTimeout(() => { btnCopy.textContent = 'Копировать'; }, 1400);
-              });
-
-              window.__startApp = function() {
-                if (startedOnce) return;
-                startedOnce = true;
-                const savedRegion = localStorage.getItem(REGION_STORAGE_KEY);
-                if (savedRegion) {
-                  regionSelect.value = savedRegion;
-                }
-                fetchMoreBatch(true, true);
-              };
-
-              window.addEventListener('DOMContentLoaded', () => {
-                setTimeout(() => window.__startApp(), 250);
-              });
-            </script>
-          </body>
-          </html>
           """)
           EOF
           ls -la
@@ -1239,5 +1130,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tiktok-guest-feed-apk
+          name: tiktok-guest-native-apk
           path: app/build/outputs/apk/debug/*.apk
