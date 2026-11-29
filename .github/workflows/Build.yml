@@ -107,8 +107,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "2.0"
+                  versionCode = 5
+                  versionName = "2.1"
               }
 
               buildTypes {
@@ -699,9 +699,9 @@ jobs:
                   runOnUiThread {
                       if (!::logsView.isInitialized) return@runOnUiThread
                       logBuilder.append("[").append(ts).append("] ").append(line).append("\n")
-                      val text = logBuilder.toString()
-                      if (text.length > 18000) {
-                          logBuilder.delete(0, text.length - 14000)
+                      val currentText = logBuilder.toString()
+                      if (currentText.length > 18000) {
+                          logBuilder.delete(0, currentText.length - 14000)
                       }
                       logsView.text = logBuilder.toString()
                   }
