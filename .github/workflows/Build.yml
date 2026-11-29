@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 23
-                  versionName = "4.0"
+                  versionCode = 25
+                  versionName = "5.0"
               }
 
               buildTypes {
@@ -123,6 +123,8 @@ jobs:
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-ui:1.4.1")
           }
           EOF
 
@@ -166,6 +168,8 @@ jobs:
           import org.json.JSONObject
           import java.io.File
           import java.io.FileOutputStream
+          import java.net.InetSocketAddress
+          import java.net.Proxy
           import java.security.MessageDigest
           import java.util.UUID
           import java.util.concurrent.ConcurrentHashMap
@@ -173,10 +177,29 @@ jobs:
           import kotlin.math.abs
           import kotlin.random.Random
 
+          data class AuthorProfile(
+              val uniqueId: String,
+              val nickname: String,
+              val bio: String,
+              val avatarUrl: String,
+              val followerCount: Long,
+              val followingCount: Long,
+              val heartCount: Long,
+              val videoCount: Long,
+              val verified: Boolean
+          )
+
           data class VideoItem(
               val id: String,
               val author: String,
               val nickname: String,
+              val bio: String,
+              val avatarUrl: String,
+              val followerCount: Long,
+              val followingCount: Long,
+              val heartCount: Long,
+              val videoCount: Long,
+              val verified: Boolean,
               val title: String,
               val regionHint: String,
               val diggCount: Long,
@@ -207,9 +230,9 @@ jobs:
                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                   const val BROWSER_VERSION =
                       "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                  const val MAX_VIDEO_BYTES = 35L * 1024L * 1024L
+                  const val MAX_VIDEO_BYTES = 45L * 1024L * 1024L
                   const val MIN_VALID_VIDEO_BYTES = 32L * 1024L
-                  const val MAX_CACHE_BYTES = 160L * 1024L * 1024L
+                  const val MAX_CACHE_BYTES = 180L * 1024L * 1024L
                   private val CATEGORIES = listOf("110", "111", "112", "113", "114")
                   private val START_CURSORS = listOf(0, 15, 30, 45, 60)
                   private val GEO_ENDPOINTS = listOf(
@@ -297,23 +320,77 @@ jobs:
 
               private val cookieJar = SessionCookieJar()
 
-              private val apiClient: OkHttpClient = OkHttpClient.Builder()
-                  .cookieJar(cookieJar)
-                  .followRedirects(true)
-                  .followSslRedirects(true)
-                  .connectTimeout(4, TimeUnit.SECONDS)
-                  .readTimeout(6, TimeUnit.SECONDS)
-                  .callTimeout(10, TimeUnit.SECONDS)
-                  .build()
+              @Volatile
+              private var proxyHost: String = ""
 
-              private val videoClient: OkHttpClient = OkHttpClient.Builder()
-                  .cookieJar(cookieJar)
-                  .followRedirects(true)
-                  .followSslRedirects(true)
-                  .connectTimeout(4, TimeUnit.SECONDS)
-                  .readTimeout(12, TimeUnit.SECONDS)
-                  .callTimeout(20, TimeUnit.SECONDS)
-                  .build()
+              @Volatile
+              private var proxyPort: Int = 0
+
+              @Volatile
+              private var proxyType: String = "HTTP"
+
+              @Volatile
+              private var apiClient: OkHttpClient = buildApiClient()
+
+              @Volatile
+              private var videoClient: OkHttpClient = buildVideoClient()
+
+              private fun resolveProxy(): Proxy? {
+                  val h = proxyHost.trim()
+                  val p = proxyPort
+                  if (h.isEmpty() || p !in 1..65535) return null
+                  val type = if (proxyType.equals("SOCKS", ignoreCase = true) || proxyType.equals("SOCKS5", ignoreCase = true)) {
+                      Proxy.Type.SOCKS
+                  } else {
+                      Proxy.Type.HTTP
+                  }
+                  return Proxy(type, InetSocketAddress(h, p))
+              }
+
+              private fun buildApiClient(): OkHttpClient {
+                  val b = OkHttpClient.Builder()
+                      .cookieJar(cookieJar)
+                      .followRedirects(true)
+                      .followSslRedirects(true)
+                      .connectTimeout(5, TimeUnit.SECONDS)
+                      .readTimeout(7, TimeUnit.SECONDS)
+                      .callTimeout(11, TimeUnit.SECONDS)
+                  resolveProxy()?.let { b.proxy(it) }
+                  return b.build()
+              }
+
+              private fun buildVideoClient(): OkHttpClient {
+                  val b = OkHttpClient.Builder()
+                      .cookieJar(cookieJar)
+                      .followRedirects(true)
+                      .followSslRedirects(true)
+                      .connectTimeout(5, TimeUnit.SECONDS)
+                      .readTimeout(14, TimeUnit.SECONDS)
+                      .callTimeout(24, TimeUnit.SECONDS)
+                  resolveProxy()?.let { b.proxy(it) }
+                  return b.build()
+              }
+
+              fun configureProxy(host: String, port: Int, type: String) {
+                  proxyHost = host.trim()
+                  proxyPort = port
+                  proxyType = type.uppercase()
+                  apiClient = buildApiClient()
+                  videoClient = buildVideoClient()
+                  if (proxyHost.isNotEmpty() && proxyPort in 1..65535) {
+                      onLog("Прокси включён: ${this.proxyType} $proxyHost:$proxyPort")
+                  } else {
+                      onLog("Прокси отключён: прямой сетевой маршрут")
+                  }
+              }
+
+              fun proxyStatusLabel(): String {
+                  return if (proxyHost.isNotEmpty() && proxyPort in 1..65535) {
+                      "${proxyType}:$proxyHost:$proxyPort"
+                  } else {
+                      "DIRECT IP"
+                  }
+              }
 
               @Volatile
               private var webId: String = ""
@@ -422,7 +499,7 @@ jobs:
                   activeMsToken = ""
 
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
-                  onLog("Сессия [$currentRegion] cat=$primaryCategory web_id=$webId -> прогрев /explore")
+                  onLog("Сессия [$currentRegion] (${proxyStatusLabel()}) cat=$primaryCategory -> прогрев /explore")
 
                   try {
                       val warmupReq = Request.Builder()
@@ -450,17 +527,17 @@ jobs:
                           if (!foundToken.isNullOrBlank()) {
                               activeMsToken = foundToken
                               cookieJar.setCookieValue("msToken", activeMsToken)
-                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=сеть(${activeMsToken.take(12)}...)")
+                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=сеть")
                           } else {
                               activeMsToken = generateFallbackMsToken("$webId:$currentRegion")
                               cookieJar.setCookieValue("msToken", activeMsToken)
-                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=gen(${activeMsToken.take(12)}...)")
+                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=gen")
                           }
                       }
                   } catch (e: Exception) {
                       activeMsToken = generateFallbackMsToken("$webId:$currentRegion")
                       cookieJar.setCookieValue("msToken", activeMsToken)
-                      onLog("Ошибка прогрева: ${e.javaClass.simpleName} | msToken=gen(${activeMsToken.take(12)}...)")
+                      onLog("Ошибка прогрева: ${e.javaClass.simpleName} | msToken=gen")
                   }
               }
 
@@ -527,6 +604,134 @@ jobs:
                       .build()
               }
 
+              fun fetchAuthorProfile(item: VideoItem): AuthorProfile {
+                  val cleanUser = item.author.removePrefix("@").trim()
+                  if (cleanUser.isEmpty() || cleanUser == "guest") {
+                      return AuthorProfile(
+                          uniqueId = item.author,
+                          nickname = item.nickname,
+                          bio = item.bio.ifBlank { "Гостевой автор без профиля." },
+                          avatarUrl = item.avatarUrl,
+                          followerCount = item.followerCount,
+                          followingCount = item.followingCount,
+                          heartCount = item.heartCount,
+                          videoCount = item.videoCount,
+                          verified = item.verified
+                      )
+                  }
+                  try {
+                      val req = Request.Builder()
+                          .url("https://www.tiktok.com/@$cleanUser")
+                          .header("User-Agent", USER_AGENT)
+                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                          .header("Accept-Language", languageForRegion(currentRegion))
+                          .build()
+                      apiClient.newCall(req).execute().use { resp ->
+                          val html = resp.body?.string() ?: ""
+                          val bioMatch = Regex(""""signature"\s*:\s*"([^"\\]*)"""").find(html)
+                          val nickMatch = Regex(""""nickname"\s*:\s*"([^"\\]*)"""").find(html)
+                          val followerMatch = Regex(""""followerCount"\s*:\s*(\d+)""").find(html)
+                          val followingMatch = Regex(""""followingCount"\s*:\s*(\d+)""").find(html)
+                          val heartMatch = Regex(""""heartCount"\s*:\s*(\d+)""").find(html)
+                          val videoMatch = Regex(""""videoCount"\s*:\s*(\d+)""").find(html)
+                          val avatarMatch = Regex(""""avatarLarger"\s*:\s*"([^"\\]*)"""").find(html)
+                              ?: Regex(""""avatarMedium"\s*:\s*"([^"\\]*)"""").find(html)
+
+                          val decodedBio = bioMatch?.groupValues?.getOrNull(1)
+                              ?.replace("\\u002F", "/")
+                              ?.replace("\\n", "\n")
+                              ?.takeIf { it.isNotBlank() }
+                              ?: item.bio
+
+                          return AuthorProfile(
+                              uniqueId = cleanUser,
+                              nickname = nickMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: item.nickname,
+                              bio = decodedBio.ifBlank { "Описание не указано." },
+                              avatarUrl = avatarMatch?.groupValues?.getOrNull(1)?.replace("\\u002F", "/") ?: item.avatarUrl,
+                              followerCount = followerMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: item.followerCount,
+                              followingCount = followingMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: item.followingCount,
+                              heartCount = heartMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: item.heartCount,
+                              videoCount = videoMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: item.videoCount,
+                              verified = item.verified
+                          )
+                      }
+                  } catch (e: Exception) {
+                      onLog("Профиль @$cleanUser догруз ошибка: ${e.javaClass.simpleName}")
+                  }
+                  return AuthorProfile(
+                      uniqueId = cleanUser,
+                      nickname = item.nickname,
+                      bio = item.bio.ifBlank { "Не удалось загрузить профиль с сервера." },
+                      avatarUrl = item.avatarUrl,
+                      followerCount = item.followerCount,
+                      followingCount = item.followingCount,
+                      heartCount = item.heartCount,
+                      videoCount = item.videoCount,
+                      verified = item.verified
+                  )
+              }
+
+              fun fetchRemoteComments(videoId: String): Pair<List<Pair<String, String>>, String?> {
+                  val base = "https://www.tiktok.com/api/comment/list/".toHttpUrlOrNull() ?: return Pair(emptyList(), "URL error")
+                  val msToken = cookieJar.getCookieMap()["msToken"]?.takeIf { it.isNotBlank() } ?: activeMsToken
+                  val url = base.newBuilder()
+                      .addQueryParameter("aid", "1988")
+                      .addQueryParameter("app_name", "tiktok_web")
+                      .addQueryParameter("aweme_id", videoId)
+                      .addQueryParameter("count", "20")
+                      .addQueryParameter("cursor", "0")
+                      .addQueryParameter("device_id", webId)
+                      .addQueryParameter("region", currentRegion)
+                      .addQueryParameter("priority_region", currentRegion)
+                      .addQueryParameter("msToken", msToken)
+                      .build()
+
+                  val signedUrl = url.newBuilder()
+                      .addQueryParameter("X-Bogus", generateXBogus(url.toString(), USER_AGENT, msToken))
+                      .addQueryParameter("_signature", generateSignature(url.toString(), msToken))
+                      .build()
+
+                  return try {
+                      val req = Request.Builder()
+                          .url(signedUrl)
+                          .header("User-Agent", USER_AGENT)
+                          .header("Accept", "application/json, text/plain, */*")
+                          .header("Referer", "https://www.tiktok.com/")
+                          .build()
+                      apiClient.newCall(req).execute().use { resp ->
+                          val body = resp.body?.string() ?: ""
+                          if (!resp.isSuccessful || body.length < 10) {
+                              return Pair(emptyList(), "HTTP ${resp.code} (${body.length}B)")
+                          }
+                          val root = JSONObject(body)
+                          val arr = root.optJSONArray("comments")
+                          if (arr == null || arr.length() == 0) {
+                              val statusMsg = root.optString("status_msg", "").ifBlank { "комментарии закрыты или пусты в гостевом API" }
+                              return Pair(emptyList(), statusMsg)
+                          }
+                          val list = ArrayList<Pair<String, String>>()
+                          for (i in 0 until arr.length()) {
+                              val obj = arr.optJSONObject(i) ?: continue
+                              val u = obj.optJSONObject("user")?.optString("unique_id")
+                                  ?.takeIf { it.isNotBlank() }
+                                  ?: obj.optJSONObject("user")?.optString("nickname")
+                                  ?: "user"
+                              val txt = obj.optString("text", "").trim()
+                              if (txt.isNotEmpty()) {
+                                  list.add(Pair("@$u", txt))
+                              }
+                          }
+                          if (list.isEmpty()) {
+                              Pair(emptyList(), "текст комментариев пуст")
+                          } else {
+                              Pair(list, null)
+                          }
+                      }
+                  } catch (e: Exception) {
+                      Pair(emptyList(), "${e.javaClass.simpleName}: ${e.message ?: ""}")
+                  }
+              }
+
               private fun regionAffinityScore(item: VideoItem, targetRegion: String): Int {
                   val reg = targetRegion.uppercase()
                   if (reg == "US") return 1
@@ -562,11 +767,14 @@ jobs:
                       createFreshSession(targetRegion)
                   }
 
-                  val targets = ArrayList<Triple<String, String, String>>()
-                  targets.add(Triple(GEO_ENDPOINTS[0], targetRegion, primaryCategory))
-                  targets.add(Triple(GEO_ENDPOINTS[0], targetRegion, if (primaryCategory == "110") "111" else "110"))
-                  targets.add(Triple(GEO_ENDPOINTS[1], targetRegion, primaryCategory))
-                  targets.add(Triple(GEO_ENDPOINTS[2], targetRegion, "112"))
+                  val secondaryCat = if (primaryCategory == "110") "111" else "110"
+                  val rawTargets = listOf(
+                      Triple(GEO_ENDPOINTS[0], targetRegion, primaryCategory),
+                      Triple(GEO_ENDPOINTS[0], targetRegion, secondaryCat),
+                      Triple(GEO_ENDPOINTS[1], targetRegion, primaryCategory),
+                      Triple(GEO_ENDPOINTS[2], targetRegion, "112")
+                  )
+                  val targets = rawTargets.distinctBy { "${it.first}|${it.second}|${it.third}|$cursor" }
 
                   var lastHttp = 0
                   var lastTt = -1
@@ -598,7 +806,7 @@ jobs:
                               val body = resp.body?.string() ?: ""
                               lastRawLen = body.length
 
-                              if (body.isNotEmpty()) {
+                              if (body.length > 32) {
                                   val parsed = parseFeedJson(body, cursor)
                                   parsedTotalCandidates += parsed.items.size
                                   lastTt = parsed.ttStatus
@@ -614,7 +822,7 @@ jobs:
                                   }
                                   onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, новых=$addedInCombo")
                               } else {
-                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, 0B")
+                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, ${lastRawLen}B")
                               }
                           }
                       } catch (e: Exception) {
@@ -767,16 +975,29 @@ jobs:
                           val vid = entry.optString("id", entry.optString("aweme_id", "")).trim()
                           if (vid.isEmpty()) continue
 
-                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(140)
+                          val desc = entry.optString("desc", entry.optString("title", "TikTok #${i + 1}")).take(160)
                           val regionHint = entry.optString("region", entry.optString("locationCreated", "")).trim()
                           val authorObj = entry.optJSONObject("author")
                           val author = authorObj?.optString("uniqueId")
                               ?.takeIf { it.isNotBlank() }
+                              ?: authorObj?.optString("unique_id")?.takeIf { it.isNotBlank() }
                               ?: authorObj?.optString("nickname")?.takeIf { it.isNotBlank() }
                               ?: "guest"
                           val nickname = authorObj?.optString("nickname")
                               ?.takeIf { it.isNotBlank() }
                               ?: author
+                          val bio = authorObj?.optString("signature", "") ?: ""
+                          val verified = authorObj?.optBoolean("verified", false) ?: false
+                          val avatarUrl = authorObj?.optString("avatarLarger")
+                              ?.takeIf { it.isNotBlank() }
+                              ?: authorObj?.optString("avatarMedium")
+                              ?: ""
+
+                          val authorStats = entry.optJSONObject("authorStats") ?: entry.optJSONObject("author_stats")
+                          val followerCount = authorStats?.optLong("followerCount", authorStats.optLong("follower_count", 0L)) ?: 0L
+                          val followingCount = authorStats?.optLong("followingCount", authorStats.optLong("following_count", 0L)) ?: 0L
+                          val heartCount = authorStats?.optLong("heartCount", authorStats.optLong("heart_count", 0L)) ?: 0L
+                          val videoCount = authorStats?.optLong("videoCount", authorStats.optLong("video_count", 0L)) ?: 0L
 
                           val statsObj = entry.optJSONObject("stats") ?: entry.optJSONObject("statistics")
                           val diggCount = statsObj?.optLong("diggCount", statsObj.optLong("digg_count", 0L)) ?: 0L
@@ -789,15 +1010,13 @@ jobs:
                               for (c in 0 until commentArr.length()) {
                                   val cObj = commentArr.optJSONObject(c) ?: continue
                                   val cUser = cObj.optJSONObject("user")?.optString("uniqueId")
+                                      ?: cObj.optJSONObject("user")?.optString("unique_id")
                                       ?: cObj.optString("author", "viewer")
-                                  val cText = cObj.optString("text", "")
-                                  if (cText.isNotBlank()) {
-                                      comments.add(Pair(cUser.ifBlank { "viewer" }, cText))
+                                  val cText = cObj.optString("text", "").trim()
+                                  if (cText.isNotEmpty()) {
+                                      comments.add(Pair("@${cUser.removePrefix("@")}", cText))
                                   }
                               }
-                          }
-                          if (comments.isEmpty()) {
-                              comments.add(Pair("@tt_guest", "Гостевой поток без авторизации — напиши первый комментарий."))
                           }
 
                           val videoObj = entry.optJSONObject("video") ?: continue
@@ -820,6 +1039,13 @@ jobs:
                                       id = vid,
                                       author = author,
                                       nickname = nickname,
+                                      bio = bio,
+                                      avatarUrl = avatarUrl,
+                                      followerCount = followerCount,
+                                      followingCount = followingCount,
+                                      heartCount = heartCount,
+                                      videoCount = videoCount,
+                                      verified = verified,
                                       title = desc,
                                       regionHint = regionHint,
                                       diggCount = diggCount,
@@ -900,8 +1126,7 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
-          import android.media.PlaybackParams
-          import android.os.Build
+          import android.net.Uri
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
@@ -917,12 +1142,16 @@ jobs:
           import android.widget.EditText
           import android.widget.FrameLayout
           import android.widget.LinearLayout
-          import android.widget.ScrollView
           import android.widget.Spinner
           import android.widget.TextView
           import android.widget.Toast
-          import android.widget.VideoView
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.PlaybackParameters
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
           import java.io.File
           import java.text.SimpleDateFormat
           import java.util.Date
@@ -938,7 +1167,7 @@ jobs:
 
               companion object {
                   private const val TARGET_BATCH_SIZE = 10
-                  private const val PREPARE_TIMEOUT_MS = 6500L
+                  private const val PREPARE_TIMEOUT_MS = 10000L
               }
 
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
@@ -949,28 +1178,36 @@ jobs:
               private val mainHandler = Handler(Looper.getMainLooper())
 
               private lateinit var engine: TikTokGuestEngine
+              private lateinit var exoPlayer: ExoPlayer
+              private lateinit var playerView: PlayerView
               private lateinit var rootStage: FrameLayout
               private lateinit var statusView: TextView
               private lateinit var counterView: TextView
               private lateinit var regionSpinner: Spinner
-              private lateinit var videoView: VideoView
               private lateinit var gestureHudView: TextView
               private lateinit var authorView: TextView
               private lateinit var titleView: TextView
 
               private lateinit var profileCircleBtn: TextView
               private lateinit var commentsBtn: Button
+              private lateinit var proxyBtn: Button
               private lateinit var logsBtn: Button
 
               private lateinit var sideDrawer: LinearLayout
               private lateinit var drawerTitle: TextView
               private lateinit var drawerBody: TextView
+              private lateinit var proxyBox: LinearLayout
+              private lateinit var proxyHostInput: EditText
+              private lateinit var proxyPortInput: EditText
+              private lateinit var proxyTypeSpinner: Spinner
+              private lateinit var proxyApplyBtn: Button
               private lateinit var commentInputRow: LinearLayout
               private lateinit var commentEditText: EditText
               private lateinit var commentSendBtn: Button
               private lateinit var drawerCopyBtn: Button
 
               private val items = ArrayList<VideoItem>()
+              private val remoteCommentsCache = HashMap<String, List<Pair<String, String>>>()
               private val customCommentsByVideo = HashMap<String, MutableList<Pair<String, String>>>()
               private val knownIds = HashSet<String>()
               private val failedIds = HashSet<String>()
@@ -983,7 +1220,7 @@ jobs:
               @Volatile private var isSwitchingSession = false
               private val logBuilder = StringBuilder()
 
-              private var activeDrawerMode = "NONE" // NONE, PROFILE, COMMENTS, LOGS
+              private var activeDrawerMode = "NONE" // NONE, PROFILE, COMMENTS, PROXY, LOGS
               private var isFastForwardHolding = false
               private var isRewindingHolding = false
 
@@ -991,17 +1228,17 @@ jobs:
                   override fun run() {
                       if (!isRewindingHolding) return
                       runCatching {
-                          val cur = videoView.currentPosition
-                          val nextPos = (cur - 350).coerceAtLeast(0)
-                          videoView.seekTo(nextPos)
-                          if (nextPos == 0) {
+                          val cur = exoPlayer.currentPosition
+                          val nextPos = (cur - 400L).coerceAtLeast(0L)
+                          exoPlayer.seekTo(nextPos)
+                          if (nextPos == 0L) {
                               val prevIdx = if (currentIndex > 0) currentIndex - 1 else items.lastIndex
                               if (prevIdx in items.indices && prevIdx != currentIndex) {
                                   playIndex(prevIdx)
                               }
                           }
                       }
-                      mainHandler.postDelayed(this, 90L)
+                      mainHandler.postDelayed(this, 85L)
                   }
               }
 
@@ -1031,8 +1268,8 @@ jobs:
                       if (!::drawerBody.isInitialized) return@runOnUiThread
                       logBuilder.append("[").append(ts).append("] ").append(line).append("\n")
                       val currentText = logBuilder.toString()
-                      if (currentText.length > 22000) {
-                          logBuilder.delete(0, currentText.length - 16000)
+                      if (currentText.length > 24000) {
+                          logBuilder.delete(0, currentText.length - 18000)
                       }
                       if (activeDrawerMode == "LOGS") {
                           drawerBody.text = logBuilder.toString()
@@ -1065,44 +1302,33 @@ jobs:
                   if (isFastForwardHolding) {
                       isFastForwardHolding = false
                       runCatching {
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                              videoView.setOnPreparedListener { mp ->
-                                  mp.isLooping = false
-                                  mp.start()
-                              }
-                              val mpField = VideoView::class.java.getDeclaredField("mMediaPlayer")
-                              mpField.isAccessible = true
-                              val mp = mpField.get(videoView) as? android.media.MediaPlayer
-                              mp?.playbackParams = PlaybackParams().apply { speed = 1.0f }
-                          }
+                          exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                          exoPlayer.playWhenReady = true
                       }
                   }
                   if (isRewindingHolding) {
                       isRewindingHolding = false
                       mainHandler.removeCallbacks(rewindRunnable)
-                      runCatching { videoView.start() }
+                      runCatching {
+                          exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                          exoPlayer.playWhenReady = true
+                      }
                   }
                   gestureHudView.visibility = View.GONE
               }
 
               private fun setPlaybackSpeed2x() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                      runCatching {
-                          val mpField = VideoView::class.java.getDeclaredField("mMediaPlayer")
-                          mpField.isAccessible = true
-                          val mp = mpField.get(videoView) as? android.media.MediaPlayer
-                          if (mp != null) {
-                              mp.playbackParams = PlaybackParams().apply { speed = 2.0f }
-                              isFastForwardHolding = true
-                              showHud("2x ▶▶", 0L)
-                          }
-                      }
+                  runCatching {
+                      exoPlayer.playbackParameters = PlaybackParameters(2.0f)
+                      exoPlayer.playWhenReady = true
+                      isFastForwardHolding = true
+                      showHud("2x ▶▶", 0L)
                   }
               }
 
               private fun startReverseHold() {
                   isRewindingHolding = true
-                  runCatching { videoView.pause() }
+                  runCatching { exoPlayer.playWhenReady = false }
                   showHud("◀ РЕВЕРС", 0L)
                   mainHandler.removeCallbacks(rewindRunnable)
                   mainHandler.post(rewindRunnable)
@@ -1110,14 +1336,14 @@ jobs:
 
               private fun seekBySeconds(deltaSec: Int) {
                   runCatching {
-                      val dur = videoView.duration
-                      val cur = videoView.currentPosition
-                      val target = if (dur > 0) {
-                          (cur + deltaSec * 1000).coerceIn(0, (dur - 200).coerceAtLeast(0))
+                      val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
+                      val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                      val target = if (dur > 0L) {
+                          (cur + deltaSec * 1000L).coerceIn(0L, (dur - 250L).coerceAtLeast(0L))
                       } else {
-                          (cur + deltaSec * 1000).coerceAtLeast(0)
+                          (cur + deltaSec * 1000L).coerceAtLeast(0L)
                       }
-                      videoView.seekTo(target)
+                      exoPlayer.seekTo(target)
                       showHud(if (deltaSec > 0) "+${deltaSec}с ▶" else "◀ ${deltaSec}с", 750L)
                   }
               }
@@ -1131,21 +1357,32 @@ jobs:
                   activeDrawerMode = mode
                   sideDrawer.visibility = View.VISIBLE
 
+                  proxyBox.visibility = View.GONE
+                  commentInputRow.visibility = View.GONE
+                  drawerCopyBtn.visibility = View.GONE
+
                   when (mode) {
                       "PROFILE" -> {
-                          drawerTitle.text = "Профиль автора"
-                          commentInputRow.visibility = View.GONE
-                          drawerCopyBtn.visibility = View.GONE
+                          drawerTitle.text = "Профиль"
                           if (item != null) {
-                              drawerBody.text = buildString {
-                                  append("Ник: ${item.nickname}\n")
-                                  append("Username: @${item.author}\n")
-                                  append("Регион: ${item.regionHint.ifBlank { selectedRegion() }}\n")
-                                  append("ID видео: ${item.id}\n\n")
-                                  append("Лайки: ${formatCount(item.diggCount)}\n")
-                                  append("Комментарии: ${formatCount(item.commentCount)}\n")
-                                  append("Репосты: ${formatCount(item.shareCount)}\n\n")
-                                  append("Описание:\n${item.title}")
+                              drawerBody.text = "Загрузка профиля @${item.author}..."
+                              ioPool.execute {
+                                  val prof = engine.fetchAuthorProfile(item)
+                                  runOnUiThread {
+                                      if (activeDrawerMode != "PROFILE") return@runOnUiThread
+                                      val verMark = if (prof.verified) " ✓" else ""
+                                      drawerBody.text = buildString {
+                                          append("Ник: ${prof.nickname}$verMark\n")
+                                          append("Username: @${prof.uniqueId}\n")
+                                          append("Регион: ${item.regionHint.ifBlank { selectedRegion() }}\n")
+                                          append("ID видео: ${item.id}\n\n")
+                                          append("Подписчики: ${formatCount(prof.followerCount)}\n")
+                                          append("Подписки: ${formatCount(prof.followingCount)}\n")
+                                          append("Лайки автора: ${formatCount(prof.heartCount)}\n")
+                                          append("Видео автора: ${formatCount(prof.videoCount)}\n\n")
+                                          append("О себе:\n${prof.bio}")
+                                      }
+                                  }
                               }
                           } else {
                               drawerBody.text = "Нет активного видео."
@@ -1154,28 +1391,59 @@ jobs:
                       "COMMENTS" -> {
                           drawerTitle.text = "Комментарии"
                           commentInputRow.visibility = View.VISIBLE
-                          drawerCopyBtn.visibility = View.GONE
-                          refreshCommentsText(item)
+                          if (item != null) {
+                              refreshCommentsText(item, "Загрузка комментариев...")
+                              ioPool.execute {
+                                  val (remote, errMsg) = engine.fetchRemoteComments(item.id)
+                                  runOnUiThread {
+                                      if (remote.isNotEmpty()) {
+                                          remoteCommentsCache[item.id] = remote
+                                      }
+                                      if (activeDrawerMode == "COMMENTS") {
+                                          refreshCommentsText(item, errMsg)
+                                      }
+                                  }
+                              }
+                          } else {
+                              drawerBody.text = "Нет активного видео."
+                          }
+                      }
+                      "PROXY" -> {
+                          drawerTitle.text = "Гео / Прокси"
+                          proxyBox.visibility = View.VISIBLE
+                          drawerBody.text = buildString {
+                              append("Текущий маршрут: ${engine.proxyStatusLabel()}\n")
+                              append("Выбранный регион: ${selectedRegion()}\n\n")
+                              append("Для реальной смены гео на стороне TikTok укажи HTTP или SOCKS5 прокси (или системный VPN) и нажми «Применить».")
+                          }
                       }
                       "LOGS" -> {
-                          drawerTitle.text = "Логи сессии"
-                          commentInputRow.visibility = View.GONE
+                          drawerTitle.text = "Логи"
                           drawerCopyBtn.visibility = View.VISIBLE
                           drawerBody.text = logBuilder.toString()
                       }
                   }
               }
 
-              private fun refreshCommentsText(item: VideoItem?) {
-                  if (item == null) {
-                      drawerBody.text = "Комментарии недоступны без видео."
-                      return
-                  }
+              private fun refreshCommentsText(item: VideoItem, infoNote: String? = null) {
                   val list = ArrayList<Pair<String, String>>()
                   list.addAll(item.comments)
+                  remoteCommentsCache[item.id]?.let { list.addAll(it) }
                   customCommentsByVideo[item.id]?.let { list.addAll(it) }
-                  commentsBtn.text = "💬 ${formatCount(item.commentCount + (customCommentsByVideo[item.id]?.size ?: 0))}"
-                  drawerBody.text = list.joinToString("\n\n") { (user, text) -> "$user: $text" }
+
+                  val totalCount = item.commentCount + (remoteCommentsCache[item.id]?.size ?: 0) + (customCommentsByVideo[item.id]?.size ?: 0)
+                  commentsBtn.text = "💬 ${formatCount(totalCount)}"
+
+                  drawerBody.text = if (list.isEmpty()) {
+                      infoNote ?: "Комментариев нет."
+                  } else {
+                      val header = if (!infoNote.isNullOrBlank() && remoteCommentsCache[item.id].isNullOrEmpty()) {
+                          "[$infoNote]\n\n"
+                      } else {
+                          ""
+                      }
+                      header + list.joinToString("\n\n") { (user, text) -> "$user: $text" }
+                  }
               }
 
               private fun closeDrawer() {
@@ -1211,12 +1479,11 @@ jobs:
                       if (active?.id != item.id) return@Runnable
                       failedIds.add(item.id)
                       consecutivePlayerErrors++
-                      appendLog("Таймаут VideoView (6.5с) на id=${item.id} — авто-пропуск")
-                      runCatching { videoView.stopPlayback() }
+                      appendLog("Таймаут ExoPlayer (10с) на id=${item.id} — авто-пропуск")
                       if (consecutivePlayerErrors < 4) {
                           playNext()
                       } else {
-                          statusView.text = "Долго грузится — свайпни или нажми ↻"
+                          statusView.text = "Долго грузится — свайпни или ↻"
                       }
                   }
                   prepareTimeoutRunnable = r
@@ -1238,6 +1505,38 @@ jobs:
                   val videoCacheDir = File(cacheDir, "tt_videos")
                   engine = TikTokGuestEngine(videoCacheDir) { msg -> appendLog(msg) }
 
+                  exoPlayer = ExoPlayer.Builder(this).build().apply {
+                      repeatMode = Player.REPEAT_MODE_OFF
+                      playWhenReady = true
+                      addListener(object : Player.Listener {
+                          override fun onPlaybackStateChanged(playbackState: Int) {
+                              if (playbackState == Player.STATE_READY) {
+                                  cancelPrepareTimeout()
+                                  consecutivePlayerErrors = 0
+                              } else if (playbackState == Player.STATE_ENDED) {
+                                  cancelPrepareTimeout()
+                                  stopHoldingModes()
+                                  playNext()
+                              }
+                          }
+
+                          override fun onPlayerError(error: PlaybackException) {
+                              cancelPrepareTimeout()
+                              stopHoldingModes()
+                              if (isSwitchingSession || isFinishing) return
+                              val badItem = items.getOrNull(currentIndex) ?: return
+                              failedIds.add(badItem.id)
+                              consecutivePlayerErrors++
+                              appendLog("Ошибка ExoPlayer (${error.errorCodeName}) на id=${badItem.id}")
+                              if (consecutivePlayerErrors < 4 && currentIndex + 1 < items.size) {
+                                  playIndex(currentIndex + 1)
+                              } else {
+                                  statusView.text = "Ошибка декодера — свайпни"
+                              }
+                          }
+                      })
+                  }
+
                   rootStage = FrameLayout(this).apply {
                       setBackgroundColor(Color.parseColor("#080a0e"))
                       layoutParams = ViewGroup.LayoutParams(
@@ -1246,7 +1545,9 @@ jobs:
                       )
                   }
 
-                  videoView = VideoView(this).apply {
+                  playerView = PlayerView(this).apply {
+                      player = exoPlayer
+                      useController = false
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1275,8 +1576,8 @@ jobs:
                   }
 
                   val brandLabel = TextView(this).apply {
-                      text = "TT Feed"
-                      textSize = 16f
+                      text = "TT Engine"
+                      textSize = 15.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
                   }
@@ -1368,22 +1669,37 @@ jobs:
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(8), dp(8), dp(8))
-                      val lp = LinearLayout.LayoutParams(dp(56), dp(44))
-                      lp.topMargin = dp(14)
+                      val lp = LinearLayout.LayoutParams(dp(58), dp(42))
+                      lp.topMargin = dp(12)
                       layoutParams = lp
                       setOnClickListener { openDrawer("COMMENTS") }
                   }
 
+                  proxyBtn = Button(this).apply {
+                      text = "Гео/IP"
+                      textSize = 11f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#aa171b24", 14, "#333c4f")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                      val lp = LinearLayout.LayoutParams(dp(58), dp(38))
+                      lp.topMargin = dp(10)
+                      layoutParams = lp
+                      setOnClickListener { openDrawer("PROXY") }
+                  }
+
                   logsBtn = Button(this).apply {
                       text = "Логи"
-                      textSize = 11.5f
+                      textSize = 11f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
                       background = cardBg("#aa171b24", 14, "#333c4f")
                       minHeight = 0
                       minimumHeight = 0
                       setPadding(dp(8), dp(8), dp(8), dp(8))
-                      val lp = LinearLayout.LayoutParams(dp(56), dp(40))
+                      val lp = LinearLayout.LayoutParams(dp(58), dp(38))
                       lp.topMargin = dp(10)
                       layoutParams = lp
                       setOnClickListener { openDrawer("LOGS") }
@@ -1391,6 +1707,7 @@ jobs:
 
                   rightRail.addView(profileCircleBtn)
                   rightRail.addView(commentsBtn)
+                  rightRail.addView(proxyBtn)
                   rightRail.addView(logsBtn)
 
                   val bottomCaption = LinearLayout(this).apply {
@@ -1430,11 +1747,11 @@ jobs:
                   sideDrawer = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       visibility = View.GONE
-                      background = cardBg("#f212161f", 16, "#25f4ee")
+                      background = cardBg("#f512161f", 16, "#25f4ee")
                       setPadding(dp(12), dp(12), dp(12), dp(12))
                       val lp = FrameLayout.LayoutParams(
-                          dp(275),
-                          dp(430),
+                          dp(280),
+                          dp(440),
                           Gravity.END or Gravity.CENTER_VERTICAL
                       )
                       lp.rightMargin = dp(8)
@@ -1490,6 +1807,91 @@ jobs:
                   drawerHeader.addView(drawerTitle)
                   drawerHeader.addView(drawerCopyBtn)
                   drawerHeader.addView(drawerCloseBtn)
+
+                  proxyBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  proxyHostInput = EditText(this).apply {
+                      hint = "Хост прокси (пусто = без прокси)"
+                      setHintTextColor(Color.parseColor("#94a3b8"))
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#1d2330", 8, "#334155")
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                  }
+
+                  val proxyRow2 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  proxyPortInput = EditText(this).apply {
+                      hint = "Порт"
+                      setHintTextColor(Color.parseColor("#94a3b8"))
+                      textSize = 12f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#1d2330", 8, "#334155")
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+
+                  proxyTypeSpinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          listOf("HTTP", "SOCKS5")
+                      )
+                      background = cardBg("#1d2330", 8, "#334155")
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  proxyApplyBtn = Button(this).apply {
+                      text = "Применить"
+                      textSize = 11.5f
+                      setTextColor(Color.WHITE)
+                      background = cardBg("#fe2c55", 8)
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                      setOnClickListener {
+                          val host = proxyHostInput.text.toString().trim()
+                          val port = proxyPortInput.text.toString().trim().toIntOrNull() ?: 0
+                          val pType = proxyTypeSpinner.selectedItem?.toString() ?: "HTTP"
+                          engine.configureProxy(host, port, pType)
+                          loadBatchAsync(reset = true, forceNewSession = true)
+                      }
+                  }
+
+                  proxyRow2.addView(proxyPortInput)
+                  proxyRow2.addView(proxyTypeSpinner)
+                  proxyBox.addView(proxyHostInput)
+                  proxyBox.addView(proxyRow2)
+                  proxyBox.addView(proxyApplyBtn)
 
                   drawerBody = TextView(this).apply {
                       textSize = 12f
@@ -1556,10 +1958,11 @@ jobs:
                   commentInputRow.addView(commentSendBtn)
 
                   sideDrawer.addView(drawerHeader)
+                  sideDrawer.addView(proxyBox)
                   sideDrawer.addView(drawerBody)
                   sideDrawer.addView(commentInputRow)
 
-                  rootStage.addView(videoView)
+                  rootStage.addView(playerView)
                   rootStage.addView(touchSurface)
                   rootStage.addView(gestureHudView)
                   rootStage.addView(topBar)
@@ -1620,35 +2023,6 @@ jobs:
                       true
                   }
 
-                  videoView.setOnPreparedListener { mp ->
-                      cancelPrepareTimeout()
-                      consecutivePlayerErrors = 0
-                      mp.isLooping = false
-                      mp.start()
-                  }
-
-                  videoView.setOnCompletionListener {
-                      cancelPrepareTimeout()
-                      stopHoldingModes()
-                      playNext()
-                  }
-
-                  videoView.setOnErrorListener { _, what, extra ->
-                      cancelPrepareTimeout()
-                      stopHoldingModes()
-                      if (isSwitchingSession || isFinishing) return@setOnErrorListener true
-                      val badItem = items.getOrNull(currentIndex) ?: return@setOnErrorListener true
-                      failedIds.add(badItem.id)
-                      consecutivePlayerErrors++
-                      appendLog("Ошибка VideoView ($what/$extra) на id=${badItem.id}")
-                      if (consecutivePlayerErrors < 4 && currentIndex + 1 < items.size) {
-                          playIndex(currentIndex + 1)
-                      } else {
-                          statusView.text = "Ошибка плеера — свайпни или ↻"
-                      }
-                      true
-                  }
-
                   regionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                       override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                           val chosen = regions[position]
@@ -1657,7 +2031,7 @@ jobs:
                               loadBatchAsync(reset = true, forceNewSession = true)
                               return
                           }
-                          appendLog("Переключение гео-эндпоинтов -> $chosen")
+                          appendLog("Переключение гео-эндпоинтов -> $chosen (${engine.proxyStatusLabel()})")
                           loadBatchAsync(reset = true, forceNewSession = true)
                       }
 
@@ -1712,7 +2086,7 @@ jobs:
                       cancelPrepareTimeout()
                       stopHoldingModes()
                       closeDrawer()
-                      runOnUiThread { runCatching { videoView.stopPlayback() } }
+                      runOnUiThread { runCatching { exoPlayer.stop() } }
                       items.clear()
                       knownIds.clear()
                       failedIds.clear()
@@ -1728,7 +2102,7 @@ jobs:
 
                   runOnUiThread {
                       if (reset) {
-                          statusView.text = "Запуск [$region]..."
+                          statusView.text = "[$region • ${engine.proxyStatusLabel()}]..."
                       }
                   }
 
@@ -1848,7 +2222,7 @@ jobs:
                   titleView.text = item.title
                   statusView.text = "[${selectedRegion()}] #${index + 1}"
 
-                  val extraComments = customCommentsByVideo[item.id]?.size ?: 0
+                  val extraComments = (remoteCommentsCache[item.id]?.size ?: 0) + (customCommentsByVideo[item.id]?.size ?: 0)
                   commentsBtn.text = "💬 ${formatCount(item.commentCount + extraComments)}"
 
                   if (activeDrawerMode == "PROFILE") {
@@ -1858,9 +2232,11 @@ jobs:
                       refreshCommentsText(item)
                   }
 
-                  appendLog("Воспроизведение [${index + 1}/${items.size}] id=${item.id}")
-                  videoView.setVideoPath(localFile.absolutePath)
-                  videoView.start()
+                  appendLog("ExoPlayer [${index + 1}/${items.size}] id=${item.id}")
+                  exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                  exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(localFile)))
+                  exoPlayer.prepare()
+                  exoPlayer.playWhenReady = true
                   schedulePrepareTimeout(index, item)
                   maybePrefetchNextBatch(index + 1)
               }
@@ -1871,7 +2247,10 @@ jobs:
                   isSwitchingSession = true
                   cancelPrepareTimeout()
                   sessionGeneration.incrementAndGet()
-                  runCatching { videoView.stopPlayback() }
+                  runCatching {
+                      exoPlayer.stop()
+                      exoPlayer.release()
+                  }
                   dlPool.shutdownNow()
                   ioPool.shutdownNow()
               }
