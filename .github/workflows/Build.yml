@@ -19,17 +19,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Gradle 8.7 and generate wrapper
+      - name: Install Gradle 8.7
         run: |
-          gradle --version || true
+          set -e
           curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
-          unzip -q /tmp/gradle.zip -d /opt/gradle
-          export PATH="/opt/gradle/gradle-8.7/bin:$PATH"
-          gradle wrapper --gradle-version 8.7 --distribution-type bin
-          chmod +x gradlew
+          unzip -q -o /tmp/gradle.zip -d /opt/gradle
+          ln -sf /opt/gradle/gradle-8.7/bin/gradle /usr/local/bin/gradle
+          gradle --version
 
       - name: Generate Native Kotlin Android Project
         run: |
+          set -e
           python3 - << 'EOF'
           import os
 
@@ -39,6 +39,10 @@ jobs:
                   os.makedirs(parent, exist_ok=True)
               with open(path, "w", encoding="utf-8", newline="\n") as f:
                   f.write(content.lstrip("\n"))
+
+          sdk_dir = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk"
+          if os.path.isdir(sdk_dir):
+              write_file("local.properties", f"sdk.dir={sdk_dir}\n")
 
           write_file("gradle.properties", """
           org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
@@ -603,12 +607,12 @@ jobs:
                           val jsonResult = engine.fetchFeed(region, cursor, count, forceNewSession)
                           runOnUiThread {
                               val safeJson = jsonResult
-                                  .replace("\\", "\\\\")
-                                  .replace("'", "\\'")
-                                  .replace("\n", "\\n")
-                                  .replace("\r", "")
+                                  .replace("\\\\", "\\\\\\\\")
+                                  .replace("'", "\\\\'")
+                                  .replace("\\n", "\\\\n")
+                                  .replace("\\r", "")
                               webView.evaluateJavascript(
-                                  "window.__onNativeFeed('$requestId', '$safeJson');",
+                                  "window.__onNativeFeed('" + requestId + "', '" + safeJson + "');",
                                   null
                               )
                           }
@@ -1131,14 +1135,31 @@ jobs:
           </body>
           </html>
           """)
+
+          required = [
+              "settings.gradle.kts",
+              "build.gradle.kts",
+              "gradle.properties",
+              "app/build.gradle.kts",
+              "app/src/main/AndroidManifest.xml",
+              "app/src/main/java/com/flvmefrkr/tiktokfeed/TikTokGuestEngine.kt",
+              "app/src/main/java/com/flvmefrkr/tiktokfeed/MainActivity.kt",
+              "app/src/main/assets/index.html",
+          ]
+          for req in required:
+              assert os.path.isfile(req), f"Missing generated file: {req}"
+          print("Generated all required project files in:", os.getcwd())
           EOF
+          ls -la
+          gradle wrapper --gradle-version 8.7 --distribution-type bin --no-daemon
+          chmod +x gradlew
 
       - name: Assemble Debug APK
         run: |
           set -o pipefail
           ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log || {
-            echo "=== LAST 100 LINES OF BUILD LOG ==="
-            tail -n 100 build.log
+            echo "=== LAST 120 LINES OF BUILD LOG ==="
+            tail -n 120 build.log
             exit 1
           }
 
