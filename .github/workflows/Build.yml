@@ -19,9 +19,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Setup Gradle Wrapper
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -67,6 +64,7 @@ jobs:
               repositories {
                   google()
                   mavenCentral()
+                  gradlePluginPortal()
                   maven { url = uri("https://chaquo.com/maven") }
               }
           }
