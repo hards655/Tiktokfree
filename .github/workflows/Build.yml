@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 27
-                  versionName = "7.0"
+                  versionCode = 28
+                  versionName = "8.0"
               }
 
               buildTypes {
@@ -181,7 +181,7 @@ jobs:
           data class ProxyNode(
               val host: String,
               val port: Int,
-              val type: String, // "HTTP" or "SOCKS5"
+              val type: String,
               val country: String
           )
 
@@ -241,7 +241,12 @@ jobs:
                   const val MAX_VIDEO_BYTES = 50L * 1024L * 1024L
                   const val MIN_VALID_VIDEO_BYTES = 32L * 1024L
                   const val MAX_CACHE_BYTES = 200L * 1024L * 1024L
-                  private val CATEGORIES = listOf("110", "111", "112", "113", "114")
+
+                  val ALL_CATEGORIES = listOf(
+                      "ALL", "110", "111", "112", "113", "114", "115",
+                      "116", "117", "118", "119", "120", "121", "122", "123", "124", "125"
+                  )
+                  private val FEED_CATEGORIES = ALL_CATEGORIES.filter { it != "ALL" }
                   private val START_CURSORS = listOf(0, 15, 30, 45, 60)
                   private val GEO_ENDPOINTS = listOf(
                       "https://www.tiktok.com/api/explore/item_list/",
@@ -296,14 +301,17 @@ jobs:
                       store.clear()
                       val base = "https://www.tiktok.com".toHttpUrlOrNull() ?: return
                       val exp = System.currentTimeMillis() + 30L * 24 * 3600 * 1000
-                      val idc = idcForRegion(region)
+                      val regUp = region.uppercase()
+                      val idc = idcForRegion(regUp)
                       val initial = listOf(
                           Cookie.Builder().name("tt_csrf_token").value(csrf).domain("tiktok.com").path("/").expiresAt(exp).build(),
                           Cookie.Builder().name("tt_webid").value(webId).domain("tiktok.com").path("/").expiresAt(exp).build(),
                           Cookie.Builder().name("tt_webid_v2").value(webId).domain("tiktok.com").path("/").expiresAt(exp).build(),
                           Cookie.Builder().name("cookie_enabled").value("true").domain("tiktok.com").path("/").expiresAt(exp).build(),
                           Cookie.Builder().name("tiktok_webapp_theme").value("dark").domain("tiktok.com").path("/").expiresAt(exp).build(),
-                          Cookie.Builder().name("tt-target-idc").value(idc).domain("tiktok.com").path("/").expiresAt(exp).build()
+                          Cookie.Builder().name("tt-target-idc").value(idc).domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("store-country-code").value(regUp.lowercase()).domain("tiktok.com").path("/").expiresAt(exp).build(),
+                          Cookie.Builder().name("store-idc").value(idc).domain("tiktok.com").path("/").expiresAt(exp).build()
                       )
                       saveFromResponse(base, initial)
                   }
@@ -615,7 +623,7 @@ jobs:
               fun createFreshSession(region: String) {
                   val reg = region.ifBlank { "US" }.uppercase()
                   currentRegion = if (reg == "TTP2") "US" else reg
-                  primaryCategory = CATEGORIES[Random.nextInt(CATEGORIES.size)]
+                  primaryCategory = FEED_CATEGORIES[Random.nextInt(FEED_CATEGORIES.size)]
 
                   val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
                   val u2 = abs(UUID.randomUUID().leastSignificantBits).toString()
@@ -628,10 +636,11 @@ jobs:
 
                   try {
                       val warmupReq = Request.Builder()
-                          .url("https://www.tiktok.com/explore")
+                          .url("https://www.tiktok.com/explore?lang=${appLangForRegion(currentRegion)}")
                           .header("User-Agent", USER_AGENT)
                           .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
                           .header("Accept-Language", languageForRegion(currentRegion))
+                          .header("x-tt-region", currentRegion)
                           .header("Upgrade-Insecure-Requests", "1")
                           .build()
 
@@ -868,43 +877,59 @@ jobs:
                   if (reg == "US") return 1
                   val text = "${item.author} ${item.nickname} ${item.title}".lowercase()
                   var score = 0
-                  if (item.regionHint.equals(reg, ignoreCase = true)) score += 5
+                  if (item.regionHint.equals(reg, ignoreCase = true)) score += 6
 
                   when (reg) {
                       "JP" -> {
-                          if (text.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) score += 4
+                          if (text.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) score += 5
                       }
                       "PL" -> {
-                          if (text.any { it in "ąćęłńóśźż" }) score += 4
+                          if (text.any { it in "ąćęłńóśźż" }) score += 5
                       }
                       "UA" -> {
-                          if (text.any { it in "іїєґ" }) score += 4
+                          if (text.any { it in "іїєґ" }) score += 5
                           else if (text.any { it.code in 0x0410..0x044F }) score += 2
                       }
                       "DE" -> {
-                          if (text.any { it in "äöüß" }) score += 4
+                          if (text.any { it in "äöüß" }) score += 5
                       }
                       "BR" -> {
-                          if (text.any { it in "ãõçáéêíóôú" }) score += 4
+                          if (text.any { it in "ãõçáéêíóôú" }) score += 5
                       }
                   }
                   return score
               }
 
               @Synchronized
-              fun fetchFeed(regionInput: String, cursor: Int, count: Int, forceNewSession: Boolean): FeedBatchResult {
+              fun fetchFeed(
+                  regionInput: String,
+                  categoryInput: String,
+                  cursor: Int,
+                  count: Int,
+                  forceNewSession: Boolean
+              ): FeedBatchResult {
                   val targetRegion = regionInput.ifBlank { "US" }.uppercase()
                   if (forceNewSession || webId.isEmpty() || targetRegion != currentRegion) {
                       createFreshSession(targetRegion)
                   }
 
-                  val secondaryCat = if (primaryCategory == "110") "111" else "110"
-                  val rawTargets = listOf(
-                      Triple(GEO_ENDPOINTS[0], targetRegion, primaryCategory),
-                      Triple(GEO_ENDPOINTS[0], targetRegion, secondaryCat),
-                      Triple(GEO_ENDPOINTS[1], targetRegion, primaryCategory),
-                      Triple(GEO_ENDPOINTS[2], targetRegion, "112")
-                  )
+                  val catClean = categoryInput.uppercase()
+                  val chosenCats = if (catClean == "ALL" || catClean.isBlank()) {
+                      val idx1 = abs(cursor / 15) % FEED_CATEGORIES.size
+                      val idx2 = (idx1 + 3) % FEED_CATEGORIES.size
+                      val idx3 = (idx1 + 7) % FEED_CATEGORIES.size
+                      listOf(primaryCategory, FEED_CATEGORIES[idx1], FEED_CATEGORIES[idx2], FEED_CATEGORIES[idx3]).distinct()
+                  } else {
+                      val fallbackIdx = (FEED_CATEGORIES.indexOf(catClean) + 1) % FEED_CATEGORIES.size
+                      listOf(catClean, FEED_CATEGORIES[fallbackIdx])
+                  }
+
+                  val rawTargets = ArrayList<Triple<String, String, String>>()
+                  for (c in chosenCats) {
+                      rawTargets.add(Triple(GEO_ENDPOINTS[0], targetRegion, c))
+                  }
+                  rawTargets.add(Triple(GEO_ENDPOINTS[1], targetRegion, chosenCats.first()))
+                  rawTargets.add(Triple(GEO_ENDPOINTS[2], targetRegion, chosenCats.first()))
                   val targets = rawTargets.distinctBy { "${it.first}|${it.second}|${it.third}|$cursor" }
 
                   var lastHttp = 0
@@ -928,6 +953,7 @@ jobs:
                               .header("User-Agent", USER_AGENT)
                               .header("Accept", "application/json, text/plain, */*")
                               .header("Accept-Language", languageForRegion(reg))
+                              .header("x-tt-region", reg)
                               .header("Referer", "https://www.tiktok.com/explore")
                               .header("Origin", "https://www.tiktok.com")
                               .build()
@@ -961,7 +987,7 @@ jobs:
                           onLog("[$epTag] reg=$reg ошибка: $lastErr")
                       }
 
-                      if (freshItems.size >= 24) break
+                      if (freshItems.size >= 28) break
                   }
 
                   if (freshItems.isNotEmpty()) {
@@ -973,7 +999,7 @@ jobs:
                   }
 
                   onLog(
-                      "Итого [$targetRegion]: новых_итого=${freshItems.size} (кандидатов=$parsedTotalCandidates, cur=$cursor -> $nextCursor)"
+                      "Итого [$targetRegion / $catClean]: новых_итого=${freshItems.size} (кандидатов=$parsedTotalCandidates, cur=$cursor -> $nextCursor)"
                   )
 
                   return FeedBatchResult(
@@ -1276,10 +1302,10 @@ jobs:
           import android.os.Handler
           import android.os.Looper
           import android.text.method.ScrollingMovementMethod
-          import android.view.GestureDetector
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
+          import android.view.ViewConfiguration
           import android.view.ViewGroup
           import android.widget.AdapterView
           import android.widget.ArrayAdapter
@@ -1296,6 +1322,7 @@ jobs:
           import androidx.media3.common.PlaybackException
           import androidx.media3.common.PlaybackParameters
           import androidx.media3.common.Player
+          import androidx.media3.common.SeekParameters
           import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.ui.AspectRatioFrameLayout
           import androidx.media3.ui.PlayerView
@@ -1315,9 +1342,11 @@ jobs:
               companion object {
                   private const val TARGET_BATCH_SIZE = 10
                   private const val PREPARE_TIMEOUT_MS = 10000L
+                  private const val HOLD_TRIGGER_MS = 320L
               }
 
               private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
+              private val categories = TikTokGuestEngine.ALL_CATEGORIES
               private val ioPool = Executors.newCachedThreadPool()
               private val dlPool = Executors.newFixedThreadPool(8)
               private val isFetching = AtomicBoolean(false)
@@ -1331,6 +1360,7 @@ jobs:
               private lateinit var statusView: TextView
               private lateinit var counterView: TextView
               private lateinit var regionSpinner: Spinner
+              private lateinit var categorySpinner: Spinner
               private lateinit var gestureHudView: TextView
               private lateinit var pauseOverlayBar: LinearLayout
               private lateinit var progressBar: ProgressBar
@@ -1369,6 +1399,7 @@ jobs:
               private var cursor = 0
               private var hasMore = false
               private var userSelectedRegionOnce = false
+              private var userSelectedCategoryOnce = false
               private var consecutivePlayerErrors = 0
               private var prepareTimeoutRunnable: Runnable? = null
               @Volatile private var isSwitchingSession = false
@@ -1377,23 +1408,48 @@ jobs:
               private var activeDrawerMode = "NONE"
               private var isFastForwardHolding = false
               private var isRewindingHolding = false
+              private var isHoldTriggered = false
+              private var downX = 0f
+              private var downY = 0f
+              private var downTimeMs = 0L
+              private var lastTapUpMs = 0L
+              private var lastTapSideIsRight = true
+              private var pendingSingleTapRunnable: Runnable? = null
+
+              private val holdCheckRunnable = Runnable {
+                  if (isHoldTriggered || isFastForwardHolding || isRewindingHolding) return@Runnable
+                  val width = rootStage.width.coerceAtLeast(1)
+                  if (downX >= width * 0.62f) {
+                      isHoldTriggered = true
+                      setPlaybackSpeed2x()
+                  } else if (downX <= width * 0.38f) {
+                      isHoldTriggered = true
+                      startReverseHold()
+                  }
+              }
 
               private val rewindRunnable = object : Runnable {
                   override fun run() {
                       if (!isRewindingHolding) return
                       runCatching {
+                          exoPlayer.pause()
+                          exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                           val cur = exoPlayer.currentPosition
-                          val nextPos = (cur - 220L).coerceAtLeast(0L)
+                          val nextPos = (cur - 650L).coerceAtLeast(0L)
                           exoPlayer.seekTo(nextPos)
                           syncPauseTimeline()
-                          if (nextPos == 0L) {
+                          showHud("◀ РЕВЕРС ${formatTime(nextPos)}", 0L)
+                          if (nextPos <= 150L) {
                               val prevIdx = if (currentIndex > 0) currentIndex - 1 else items.lastIndex
                               if (prevIdx in items.indices && prevIdx != currentIndex) {
+                                  isRewindingHolding = false
+                                  mainHandler.removeCallbacks(this)
                                   playIndex(prevIdx)
+                                  return@runCatching
                               }
                           }
                       }
-                      mainHandler.postDelayed(this, 65L)
+                      mainHandler.postDelayed(this, 110L)
                   }
               }
 
@@ -1486,6 +1542,7 @@ jobs:
                       return
                   }
                   runCatching {
+                      exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                       if (exoPlayer.playWhenReady) {
                           exoPlayer.playWhenReady = false
                           pauseOverlayBar.visibility = View.VISIBLE
@@ -1517,11 +1574,17 @@ jobs:
                   }
               }
 
+              private fun cancelHoldCheck() {
+                  mainHandler.removeCallbacks(holdCheckRunnable)
+              }
+
               private fun stopHoldingModes() {
+                  cancelHoldCheck()
                   if (isFastForwardHolding) {
                       isFastForwardHolding = false
                       runCatching {
                           exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                          exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                           exoPlayer.playWhenReady = true
                           pauseOverlayBar.visibility = View.GONE
                       }
@@ -1531,6 +1594,7 @@ jobs:
                       mainHandler.removeCallbacks(rewindRunnable)
                       runCatching {
                           exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                          exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                           exoPlayer.playWhenReady = true
                           pauseOverlayBar.visibility = View.GONE
                       }
@@ -1540,6 +1604,7 @@ jobs:
 
               private fun setPlaybackSpeed2x() {
                   runCatching {
+                      exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                       exoPlayer.playbackParameters = PlaybackParameters(2.0f)
                       exoPlayer.playWhenReady = true
                       pauseOverlayBar.visibility = View.GONE
@@ -1551,16 +1616,21 @@ jobs:
               private fun startReverseHold() {
                   isRewindingHolding = true
                   runCatching {
-                      exoPlayer.playWhenReady = false
+                      exoPlayer.pause()
                       exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                      val startPos = (exoPlayer.currentPosition - 650L).coerceAtLeast(0L)
+                      exoPlayer.seekTo(startPos)
+                      syncPauseTimeline()
                   }
                   showHud("◀ РЕВЕРС", 0L)
                   mainHandler.removeCallbacks(rewindRunnable)
-                  mainHandler.post(rewindRunnable)
+                  mainHandler.postDelayed(rewindRunnable, 110L)
               }
 
               private fun seekBySeconds(deltaSec: Int) {
                   runCatching {
+                      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
                       val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
                       val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
                       val target = if (dur > 0L) {
@@ -1639,8 +1709,8 @@ jobs:
                           proxyBox.visibility = View.VISIBLE
                           drawerBody.text = buildString {
                               append("Маршрут: ${engine.proxyStatusLabel()}\n")
-                              append("Регион: ${selectedRegion()}\n\n")
-                              append("Нажми «Авто-прокси по гео» для поиска и проверки рабочего прокси под выбранный регион или укажи свой хост/порт.")
+                              append("Регион: ${selectedRegion()} • Кат: ${selectedCategory()}\n\n")
+                              append("Нажми «Авто-прокси по гео» для поиска рабочего прокси под регион или проверь выдачу по гео-параметрам.")
                           }
                       }
                       "LOGS" -> {
@@ -1797,7 +1867,7 @@ jobs:
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                       background = cardBg("#9907090e", 0)
-                      setPadding(dp(12), dp(10), dp(12), dp(10))
+                      setPadding(dp(10), dp(10), dp(10), dp(10))
                       layoutParams = FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1807,7 +1877,7 @@ jobs:
 
                   val brandLabel = TextView(this).apply {
                       text = "TT"
-                      textSize = 15f
+                      textSize = 14.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.WHITE)
                   }
@@ -1823,24 +1893,39 @@ jobs:
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT
                       )
-                      lp.leftMargin = dp(8)
+                      lp.leftMargin = dp(6)
+                      layoutParams = lp
+                  }
+
+                  categorySpinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          categories
+                      )
+                      background = cardBg("#161b26", 12, "#2a3447")
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.leftMargin = dp(5)
                       layoutParams = lp
                   }
 
                   statusView = TextView(this).apply {
                       text = "Старт..."
-                      textSize = 11.5f
+                      textSize = 11f
                       setTextColor(Color.parseColor("#e2e8f0"))
                       maxLines = 1
                       val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                      lp.leftMargin = dp(8)
+                      lp.leftMargin = dp(6)
                       lp.rightMargin = dp(6)
                       layoutParams = lp
                   }
 
                   counterView = TextView(this).apply {
                       text = "0 / 0"
-                      textSize = 12f
+                      textSize = 11.5f
                       setTypeface(typeface, Typeface.BOLD)
                       setTextColor(Color.parseColor("#25f4ee"))
                       background = cardBg("#161b26", 12, "#2a3447")
@@ -1849,6 +1934,7 @@ jobs:
 
                   topBar.addView(brandLabel)
                   topBar.addView(regionSpinner)
+                  topBar.addView(categorySpinner)
                   topBar.addView(statusView)
                   topBar.addView(counterView)
 
@@ -2344,61 +2430,72 @@ jobs:
                   rootStage.addView(sideDrawer)
                   setContentView(rootStage)
 
-                  val gestureDetector = GestureDetector(
-                      this,
-                      object : GestureDetector.SimpleOnGestureListener() {
-                          override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                              togglePauseBySingleTap()
-                              return true
-                          }
+                  val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+                  val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
 
-                          override fun onDoubleTap(e: MotionEvent): Boolean {
-                              val midX = touchSurface.width / 2f
-                              if (e.x < midX) {
-                                  seekBySeconds(-5)
-                              } else {
-                                  seekBySeconds(5)
+                  touchSurface.setOnTouchListener { _, event ->
+                      when (event.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = event.x
+                              downY = event.y
+                              downTimeMs = android.os.SystemClock.uptimeMillis()
+                              isHoldTriggered = false
+                              cancelHoldCheck()
+                              mainHandler.postDelayed(holdCheckRunnable, HOLD_TRIGGER_MS)
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = abs(event.x - downX)
+                              val dy = abs(event.y - downY)
+                              if (!isHoldTriggered && (dx > touchSlop || dy > touchSlop)) {
+                                  cancelHoldCheck()
                               }
-                              return true
+                              true
                           }
-
-                          override fun onLongPress(e: MotionEvent) {
-                              val midX = touchSurface.width / 2f
-                              if (e.x >= midX) {
-                                  setPlaybackSpeed2x()
-                              } else {
-                                  startReverseHold()
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              cancelHoldCheck()
+                              val wasHolding = isHoldTriggered || isFastForwardHolding || isRewindingHolding
+                              stopHoldingModes()
+                              if (wasHolding) {
+                                  return@setOnTouchListener true
                               }
-                          }
 
-                          override fun onFling(
-                              e1: MotionEvent?,
-                              e2: MotionEvent,
-                              velocityX: Float,
-                              velocityY: Float
-                          ): Boolean {
-                              if (e1 == null) return false
-                              val dy = e2.y - e1.y
-                              val dx = e2.x - e1.x
+                              val upTime = android.os.SystemClock.uptimeMillis()
+                              val dx = event.x - downX
+                              val dy = event.y - downY
+
                               if (abs(dy) > dp(65) && abs(dy) > abs(dx)) {
+                                  pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
                                   if (dy < 0) {
                                       playNext()
                                   } else if (currentIndex > 0) {
                                       playIndex(currentIndex - 1)
                                   }
-                                  return true
+                                  return@setOnTouchListener true
                               }
-                              return false
-                          }
-                      }
-                  )
 
-                  touchSurface.setOnTouchListener { _, event ->
-                      gestureDetector.onTouchEvent(event)
-                      if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
-                          stopHoldingModes()
+                              if (abs(dx) <= touchSlop && abs(dy) <= touchSlop) {
+                                  val isRight = event.x >= (rootStage.width.coerceAtLeast(1) / 2f)
+                                  if (upTime - lastTapUpMs <= doubleTapTimeout && isRight == lastTapSideIsRight) {
+                                      pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+                                      pendingSingleTapRunnable = null
+                                      lastTapUpMs = 0L
+                                      seekBySeconds(if (isRight) 5 else -5)
+                                  } else {
+                                      lastTapUpMs = upTime
+                                      lastTapSideIsRight = isRight
+                                      val tapAction = Runnable {
+                                          pendingSingleTapRunnable = null
+                                          togglePauseBySingleTap()
+                                      }
+                                      pendingSingleTapRunnable = tapAction
+                                      mainHandler.postDelayed(tapAction, doubleTapTimeout)
+                                  }
+                              }
+                              true
+                          }
+                          else -> true
                       }
-                      true
                   }
 
                   regionSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -2415,11 +2512,30 @@ jobs:
 
                       override fun onNothingSelected(parent: AdapterView<*>?) {}
                   }
+
+                  categorySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                          val chosenCat = categories[position]
+                          if (!userSelectedCategoryOnce) {
+                              userSelectedCategoryOnce = true
+                              return
+                          }
+                          appendLog("Смена категории рекомендаций -> $chosenCat")
+                          loadBatchAsync(reset = true, forceNewSession = false)
+                      }
+
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
               }
 
               private fun selectedRegion(): String {
                   val pos = regionSpinner.selectedItemPosition
                   return if (pos in regions.indices) regions[pos] else "US"
+              }
+
+              private fun selectedCategory(): String {
+                  val pos = categorySpinner.selectedItemPosition
+                  return if (pos in categories.indices) categories[pos] else "ALL"
               }
 
               private fun maybePrefetchNextBatch(currentPosOneBased: Int) {
@@ -2459,6 +2575,7 @@ jobs:
                   }
 
                   val region = selectedRegion()
+                  val category = selectedCategory()
 
                   if (reset) {
                       cancelPrepareTimeout()
@@ -2481,7 +2598,7 @@ jobs:
 
                   runOnUiThread {
                       if (reset) {
-                          statusView.text = "[$region • ${engine.proxyStatusLabel()}]..."
+                          statusView.text = "[$region/$category]..."
                       }
                   }
 
@@ -2491,8 +2608,9 @@ jobs:
                       try {
                           val batch = engine.fetchFeed(
                               regionInput = region,
+                              categoryInput = category,
                               cursor = cursor,
-                              count = 24,
+                              count = 28,
                               forceNewSession = forceNewSession
                           )
                           if (activeGen != sessionGeneration.get()) return@execute
@@ -2500,7 +2618,7 @@ jobs:
                           cursor = batch.nextCursor
                           hasMore = batch.hasMore || batch.items.isNotEmpty()
 
-                          for (vid in batch.items.take(20)) {
+                          for (vid in batch.items.take(24)) {
                               if (activeGen != sessionGeneration.get()) return@execute
                               if (knownIds.contains(vid.id) || failedIds.contains(vid.id)) continue
                               tasks.add(dlPool.submit(Callable {
@@ -2601,7 +2719,7 @@ jobs:
                   val hintTag = if (item.regionHint.isNotBlank()) " [${item.regionHint}]" else ""
                   authorView.text = "@${item.author}$hintTag"
                   titleView.text = item.title
-                  statusView.text = "[${selectedRegion()}] #${index + 1}"
+                  statusView.text = "[${selectedRegion()}/${selectedCategory()}] #${index + 1}"
 
                   refreshLikeButton(item)
                   val extraComments = (remoteCommentsCache[item.id]?.size ?: 0) + (customCommentsByVideo[item.id]?.size ?: 0)
@@ -2616,6 +2734,7 @@ jobs:
 
                   appendLog("ExoPlayer [${index + 1}/${items.size}] id=${item.id}")
                   exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
+                  exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                   exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(localFile)))
                   exoPlayer.prepare()
                   exoPlayer.playWhenReady = true
@@ -2626,6 +2745,7 @@ jobs:
               override fun onDestroy() {
                   super.onDestroy()
                   stopHoldingModes()
+                  pendingSingleTapRunnable?.let { mainHandler.removeCallbacks(it) }
                   mainHandler.removeCallbacks(timelineRunnable)
                   isSwitchingSession = true
                   cancelPrepareTimeout()
