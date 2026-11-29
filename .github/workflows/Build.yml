@@ -425,7 +425,7 @@ jobs:
               }
 
               fun interceptStream(request: WebResourceRequest): WebResourceResponse? {
-                  val uri = request.url ?: return null
+                  val uri: Uri = request.url
                   if (uri.host != "local.tt" || uri.path != "/stream") return null
                   val videoUrl = uri.getQueryParameter("u") ?: return null
                   if (!videoUrl.startsWith("http")) return null
@@ -599,6 +599,8 @@ jobs:
           import android.webkit.WebView
           import android.webkit.WebViewClient
           import androidx.appcompat.app.AppCompatActivity
+          import org.json.JSONArray
+          import org.json.JSONObject
           import java.util.concurrent.Executors
 
           class MainActivity : AppCompatActivity() {
@@ -610,12 +612,8 @@ jobs:
               private fun pushLogToJs(message: String) {
                   runOnUiThread {
                       if (!::webView.isInitialized) return@runOnUiThread
-                      val safe = message
-                          .replace("\\\\", "\\\\\\\\")
-                          .replace("'", "\\\\'")
-                          .replace("\\n", " ")
-                          .replace("\\r", "")
-                      webView.evaluateJavascript("window.__onNativeLog && window.__onNativeLog('$safe');", null)
+                      val quoted = JSONObject.quote(message)
+                      webView.evaluateJavascript("window.__onNativeLog && window.__onNativeLog($quoted);", null)
                   }
               }
 
@@ -631,17 +629,19 @@ jobs:
                           val jsonResult = try {
                               engine.fetchFeed(region, cursor, count, forceNewSession)
                           } catch (e: Exception) {
-                              "{\"ok\":false,\"err\":\"${e.javaClass.simpleName}: ${e.message}\",\"items\":[],\"has_more\":false}"
+                              JSONObject().apply {
+                                  put("ok", false)
+                                  put("err", "${e.javaClass.simpleName}: ${e.message ?: ""}")
+                                  put("items", JSONArray())
+                                  put("has_more", false)
+                              }.toString()
                           }
                           runOnUiThread {
                               if (!::webView.isInitialized) return@runOnUiThread
-                              val safeJson = jsonResult
-                                  .replace("\\\\", "\\\\\\\\")
-                                  .replace("'", "\\\\'")
-                                  .replace("\\n", "\\\\n")
-                                  .replace("\\r", "")
+                              val quotedReqId = JSONObject.quote(requestId)
+                              val quotedJson = JSONObject.quote(jsonResult)
                               webView.evaluateJavascript(
-                                  "window.__onNativeFeed && window.__onNativeFeed('$requestId', '$safeJson');",
+                                  "window.__onNativeFeed && window.__onNativeFeed($quotedReqId, $quotedJson);",
                                   null
                               )
                           }
@@ -1200,9 +1200,11 @@ jobs:
       - name: Assemble Debug APK
         run: |
           set -o pipefail
-          ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log || {
-            echo "=== LAST 120 LINES OF BUILD LOG ==="
-            tail -n 120 build.log
+          ./gradlew assembleDebug --console=plain --stacktrace 2>&1 | tee build.log || {
+            echo "=== COMPILER ERRORS ==="
+            grep -E "(^e:|error:|FAILURE:|Caused by:)" build.log | tail -n 60
+            echo "=== LAST 80 LINES ==="
+            tail -n 80 build.log
             exit 1
           }
 
