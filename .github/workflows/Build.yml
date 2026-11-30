@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 34
-                  versionName = "8.6"
+                  versionCode = 35
+                  versionName = "8.7"
               }
 
               buildTypes {
@@ -382,9 +382,9 @@ jobs:
                       .cookieJar(cookieJar)
                       .followRedirects(true)
                       .followSslRedirects(true)
-                      .connectTimeout(5, TimeUnit.SECONDS)
-                      .readTimeout(8, TimeUnit.SECONDS)
-                      .callTimeout(11, TimeUnit.SECONDS)
+                      .connectTimeout(4, TimeUnit.SECONDS)
+                      .readTimeout(7, TimeUnit.SECONDS)
+                      .callTimeout(9, TimeUnit.SECONDS)
                   resolveProxy()?.let { b.proxy(it) }
                   return b.build()
               }
@@ -396,7 +396,7 @@ jobs:
                       .followSslRedirects(true)
                       .connectTimeout(4, TimeUnit.SECONDS)
                       .readTimeout(10, TimeUnit.SECONDS)
-                      .callTimeout(18, TimeUnit.SECONDS)
+                      .callTimeout(16, TimeUnit.SECONDS)
                   resolveProxy()?.let { b.proxy(it) }
                   return b.build()
               }
@@ -544,7 +544,7 @@ jobs:
               private var currentRegion: String = "US"
 
               @Volatile
-              private var primaryCategory: String = "121"
+              private var primaryCategory: String = "113"
 
               @Volatile
               private var activeMsToken: String = ""
@@ -679,10 +679,11 @@ jobs:
               fun createFreshSession(region: String) {
                   val reg = region.ifBlank { "US" }.uppercase()
                   currentRegion = if (reg == "TTP2") "US" else reg
-                  primaryCategory = if (currentRegion == "US") {
-                      "121"
-                  } else {
-                      FEED_CATEGORIES[Random.nextInt(FEED_CATEGORIES.size)]
+                  primaryCategory = when (currentRegion) {
+                      "US" -> "113"
+                      "KZ" -> "116"
+                      "DE" -> "119"
+                      else -> "113"
                   }
 
                   val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
@@ -692,29 +693,37 @@ jobs:
                   activeMsToken = ""
 
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
-                  onLog("Сессия [$currentRegion] (${proxyStatusLabel()}) cat=$primaryCategory -> прогрев /explore")
+                  onLog("Сессия [$currentRegion] (${proxyStatusLabel()}) cat=$primaryCategory -> прогрев")
+
+                  val warmupCandidates = listOf(
+                      Pair("https://m.tiktok.com/", MOBILE_USER_AGENT),
+                      Pair("https://www.tiktok.com/explore", USER_AGENT)
+                  )
 
                   var tokenSource = "gen"
                   var lastCode = 0
-                  try {
-                      val warmupReq = Request.Builder()
-                          .url("https://m.tiktok.com/explore?lang=${appLangForRegion(currentRegion)}")
-                          .header("User-Agent", MOBILE_USER_AGENT)
-                          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-                          .header("Accept-Language", languageForRegion(currentRegion))
-                          .header("x-tt-region", currentRegion)
-                          .header("Upgrade-Insecure-Requests", "1")
-                          .build()
+                  for ((wUrl, ua) in warmupCandidates) {
+                      try {
+                          val warmupReq = Request.Builder()
+                              .url(wUrl)
+                              .header("User-Agent", ua)
+                              .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+                              .header("Accept-Language", languageForRegion(currentRegion))
+                              .header("x-tt-region", currentRegion)
+                              .header("Upgrade-Insecure-Requests", "1")
+                              .build()
 
-                      apiClient.newCall(warmupReq).execute().use { resp ->
-                          lastCode = resp.code
-                          val htmlBody = resp.body?.string() ?: ""
-                          harvestTokensFromResponse(resp, htmlBody)
-                          if (activeMsToken.isNotBlank() && resp.code in 200..399) {
-                              tokenSource = "сеть"
+                          apiClient.newCall(warmupReq).execute().use { resp ->
+                              lastCode = resp.code
+                              val htmlBody = resp.body?.string() ?: ""
+                              harvestTokensFromResponse(resp, htmlBody)
+                              if (activeMsToken.isNotBlank() && resp.code in 200..399) {
+                                  tokenSource = "сеть"
+                              }
                           }
+                          if (tokenSource == "сеть") break
+                      } catch (_: Exception) {
                       }
-                  } catch (_: Exception) {
                   }
 
                   if (activeMsToken.isBlank()) {
@@ -1045,6 +1054,7 @@ jobs:
                       val targets = rawTargets.distinctBy { "${it.first}|${it.second}|${it.third}|$curTry" }
 
                       for ((endpoint, reg, cat) in targets) {
+                          if (freshItems.size >= 26) break@outer
                           val req = buildSignedRequestForEndpoint(endpoint, reg, cat, count, curTry) ?: continue
                           val xbShort = (req.url.queryParameter("X-Bogus") ?: "").take(10)
                           val epTag = endpoint.removePrefix("https://").substringBefore("/api/")
@@ -1080,8 +1090,6 @@ jobs:
                               lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""}"
                               onLog("[$epTag] reg=$reg ошибка: $lastErr")
                           }
-
-                          if (freshItems.size >= 26) break@outer
                       }
 
                       if (freshItems.isNotEmpty()) break@outer
@@ -1141,11 +1149,13 @@ jobs:
                           return null
                       }
                       try {
+                          val useMobile = idx % 2 == 0
                           val reqBuilder = Request.Builder()
                               .url(candidateUrl)
-                              .header("User-Agent", MOBILE_USER_AGENT)
-                              .header("Referer", "https://m.tiktok.com/")
-                              .header("Origin", "https://m.tiktok.com")
+                              .header("User-Agent", if (useMobile) MOBILE_USER_AGENT else USER_AGENT)
+                              .header("Referer", if (useMobile) "https://m.tiktok.com/" else "https://www.tiktok.com/")
+                              .header("Origin", if (useMobile) "https://m.tiktok.com" else "https://www.tiktok.com")
+                              .header("Accept-Language", languageForRegion(currentRegion))
                               .header("Accept", "*/*")
 
                           if (idx < 2) {
