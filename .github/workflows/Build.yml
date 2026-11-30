@@ -96,8 +96,8 @@ jobs:
                   applicationId = "com.flvmefrkr.tiktokfeed"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 30
-                  versionName = "8.2"
+                  versionCode = 34
+                  versionName = "8.6"
               }
 
               buildTypes {
@@ -236,22 +236,28 @@ jobs:
               companion object {
                   const val USER_AGENT =
                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                  const val MOBILE_USER_AGENT =
+                      "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
                   const val BROWSER_VERSION =
                       "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                   const val MAX_VIDEO_BYTES = 50L * 1024L * 1024L
                   const val MIN_VALID_VIDEO_BYTES = 32L * 1024L
                   const val MAX_CACHE_BYTES = 200L * 1024L * 1024L
 
+                  val DEFAULT_REGIONS = listOf(
+                      "US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR",
+                      "FR", "IT", "ES", "CA", "TR", "KR", "IN", "ID", "MX", "AR", "NL", "SE"
+                  )
+
                   val ALL_CATEGORIES = listOf(
                       "ALL", "110", "111", "112", "113", "114", "115",
                       "116", "117", "118", "119", "120", "121", "122", "123", "124", "125"
                   )
                   private val FEED_CATEGORIES = ALL_CATEGORIES.filter { it != "ALL" }
-                  private val START_CURSORS = listOf(0, 15, 30, 45, 60)
-                  private val GEO_ENDPOINTS = listOf(
+                  private const val PRIMARY_MOBILE_ENDPOINT = "https://m.tiktok.com/api/explore/item_list/"
+                  private val FALLBACK_ENDPOINTS = listOf(
                       "https://www.tiktok.com/api/explore/item_list/",
-                      "https://www.tiktok.com/api/recommend/item_list/",
-                      "https://m.tiktok.com/api/explore/item_list/"
+                      "https://www.tiktok.com/api/recommend/item_list/"
                   )
                   private const val TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
               }
@@ -271,7 +277,7 @@ jobs:
                   }
 
                   fun setCookieValue(name: String, value: String) {
-                      val base = "https://www.tiktok.com".toHttpUrlOrNull() ?: return
+                      val base = "https://m.tiktok.com".toHttpUrlOrNull() ?: return
                       val exp = System.currentTimeMillis() + 30L * 24 * 3600 * 1000
                       val cookie = Cookie.Builder()
                           .name(name)
@@ -299,7 +305,7 @@ jobs:
 
                   fun seedGuestCookies(webId: String, csrf: String, region: String) {
                       store.clear()
-                      val base = "https://www.tiktok.com".toHttpUrlOrNull() ?: return
+                      val base = "https://m.tiktok.com".toHttpUrlOrNull() ?: return
                       val exp = System.currentTimeMillis() + 30L * 24 * 3600 * 1000
                       val regUp = region.uppercase()
                       val idc = idcForRegion(regUp)
@@ -327,9 +333,9 @@ jobs:
                   }
 
                   private fun idcForRegion(region: String): String = when (region.uppercase()) {
-                      "JP" -> "alis"
-                      "BR" -> "useast2a"
-                      "US" -> "useast5"
+                      "JP", "KR", "IN", "ID" -> "alis"
+                      "BR", "MX", "AR" -> "useast2a"
+                      "US", "CA" -> "useast5"
                       else -> "maliva"
                   }
               }
@@ -377,7 +383,7 @@ jobs:
                       .followRedirects(true)
                       .followSslRedirects(true)
                       .connectTimeout(5, TimeUnit.SECONDS)
-                      .readTimeout(7, TimeUnit.SECONDS)
+                      .readTimeout(8, TimeUnit.SECONDS)
                       .callTimeout(11, TimeUnit.SECONDS)
                   resolveProxy()?.let { b.proxy(it) }
                   return b.build()
@@ -414,6 +420,36 @@ jobs:
                   } else {
                       "DIRECT IP"
                   }
+              }
+
+              fun fetchAvailableRegions(): List<String> {
+                  val found = LinkedHashSet<String>(DEFAULT_REGIONS)
+                  val endpoints = listOf(
+                      "https://m.tiktok.com/passport/web/region/list/",
+                      "https://www.tiktok.com/api/v1/region/list/"
+                  )
+                  for (ep in endpoints) {
+                      try {
+                          val req = Request.Builder()
+                              .url(ep)
+                              .header("User-Agent", MOBILE_USER_AGENT)
+                              .header("Accept", "application/json, text/plain, */*")
+                              .build()
+                          apiClient.newCall(req).execute().use { resp ->
+                              val body = resp.body?.string() ?: ""
+                              if (resp.isSuccessful && body.length > 5) {
+                                  val matches = Regex(""""(?:code|region_code|country_code|iso_code)"\s*:\s*"([A-Za-z]{2})"""").findAll(body)
+                                  for (m in matches) {
+                                      val code = m.groupValues.getOrNull(1)?.uppercase()
+                                      if (!code.isNullOrBlank()) found.add(code)
+                                  }
+                              }
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+                  onLog("Список регионов обновлён (${found.size} шт.)")
+                  return found.toList()
               }
 
               fun autoFindWorkingProxyForRegion(region: String): ProxyNode? {
@@ -474,18 +510,18 @@ jobs:
 
                   onLog("Найдено кандидатов [$reg]: ${candidates.size}, проверяю живой узел...")
 
-                  for (node in candidates.take(12)) {
+                  for (node in candidates.take(10)) {
                       val pType = if (node.type == "SOCKS5") Proxy.Type.SOCKS else Proxy.Type.HTTP
                       val testClient = OkHttpClient.Builder()
                           .proxy(Proxy(pType, InetSocketAddress(node.host, node.port)))
-                          .connectTimeout(2500, TimeUnit.MILLISECONDS)
-                          .readTimeout(3000, TimeUnit.MILLISECONDS)
-                          .callTimeout(4000, TimeUnit.MILLISECONDS)
+                          .connectTimeout(2200, TimeUnit.MILLISECONDS)
+                          .readTimeout(2500, TimeUnit.MILLISECONDS)
+                          .callTimeout(3500, TimeUnit.MILLISECONDS)
                           .build()
                       try {
                           val probe = Request.Builder()
-                              .url("https://www.tiktok.com/explore")
-                              .header("User-Agent", USER_AGENT)
+                              .url("https://m.tiktok.com/explore")
+                              .header("User-Agent", MOBILE_USER_AGENT)
                               .build()
                           testClient.newCall(probe).execute().use { r ->
                               if (r.code in 200..399) {
@@ -497,7 +533,7 @@ jobs:
                       }
                   }
 
-                  onLog("Живой прокси для [$reg] не найден — оставляю текущий маршрут (${proxyStatusLabel()})")
+                  onLog("Живой прокси для [$reg] не найден — работаю через ${proxyStatusLabel()}")
                   return null
               }
 
@@ -508,7 +544,7 @@ jobs:
               private var currentRegion: String = "US"
 
               @Volatile
-              private var primaryCategory: String = "110"
+              private var primaryCategory: String = "121"
 
               @Volatile
               private var activeMsToken: String = ""
@@ -548,7 +584,7 @@ jobs:
               }
 
               fun pickRandomStartCursor(): Int {
-                  return START_CURSORS[Random.nextInt(START_CURSORS.size)]
+                  return 0
               }
 
               private fun sha256Hex(input: String): String {
@@ -563,23 +599,51 @@ jobs:
               private fun generateFallbackMsToken(seed: String): String {
                   val digest = MessageDigest.getInstance("SHA-256")
                       .digest("$seed:${UUID.randomUUID()}:${System.nanoTime()}".toByteArray(Charsets.UTF_8))
-                  val sb = StringBuilder(128)
-                  for (i in 0 until 128) {
+                  val sb = StringBuilder(120)
+                  for (i in 0 until 120) {
                       val v = (digest[i % digest.size].toInt() + i * 17 + Random.nextInt(31)) and 0x7fffffff
                       sb.append(TOKEN_ALPHABET[v % TOKEN_ALPHABET.length])
                   }
                   return sb.toString()
               }
 
-              private fun extractMsTokenFromHtml(html: String): String? {
-                  val match = Regex("""["']?msToken["']?\s*[:=]\s*["']([A-Za-z0-9_-]{24,256})["']""").find(html)
-                  return match?.groupValues?.getOrNull(1)
+              private fun extractTokenFromResponse(resp: okhttp3.Response, html: String): String? {
+                  val fromHeader = resp.header("x-ms-token")
+                      ?: resp.headers("Set-Cookie")
+                          .firstOrNull { it.startsWith("msToken=") }
+                          ?.substringAfter("msToken=")
+                          ?.substringBefore(";")
+                  if (!fromHeader.isNullOrBlank()) return fromHeader.trim()
+
+                  val patterns = listOf(
+                      Regex("""["']?msToken["']?\s*[:=]\s*["']([A-Za-z0-9_-]{20,256})["']"""),
+                      Regex("""["']?ms_token["']?\s*[:=]\s*["']([A-Za-z0-9_-]{20,256})["']""")
+                  )
+                  for (p in patterns) {
+                      val m = p.find(html)?.groupValues?.getOrNull(1)
+                      if (!m.isNullOrBlank()) return m.trim()
+                  }
+                  return null
               }
 
-              private fun generateXBogus(urlString: String, userAgent: String, msToken: String): String {
+              private fun harvestTokensFromResponse(resp: okhttp3.Response, bodyText: String) {
+                  val cookieToken = cookieJar.getCookieMap()["msToken"]
+                  val extracted = extractTokenFromResponse(resp, bodyText)
+                  val chosen = when {
+                      !cookieToken.isNullOrBlank() -> cookieToken
+                      !extracted.isNullOrBlank() -> extracted
+                      else -> null
+                  }
+                  if (!chosen.isNullOrBlank()) {
+                      activeMsToken = chosen
+                      cookieJar.setCookieValue("msToken", chosen)
+                  }
+              }
+
+              private fun generateXBogus(urlString: String, userAgent: String, msToken: String, endpointSalt: String): String {
                   val tsSec = System.currentTimeMillis() / 1000L
-                  val h1 = sha256Hex("$urlString|$userAgent|$msToken|$tsSec")
-                  val h2 = sha256Hex("$h1|$webId|$currentRegion")
+                  val h1 = sha256Hex("$urlString|$userAgent|$msToken|$tsSec|$endpointSalt")
+                  val h2 = sha256Hex("$h1|$webId|$currentRegion|${UUID.randomUUID()}")
                   val combined = h1 + h2
                   val out = StringBuilder(28)
                   out.append("DFSz")
@@ -590,8 +654,8 @@ jobs:
                   return out.toString()
               }
 
-              private fun generateSignature(urlString: String, msToken: String): String {
-                  val raw = sha256Hex("$urlString::$msToken::${System.currentTimeMillis() / 1000L}")
+              private fun generateSignature(urlString: String, msToken: String, endpointSalt: String): String {
+                  val raw = sha256Hex("$urlString::$msToken::$endpointSalt::${System.nanoTime()}")
                   return "_" + raw.take(40)
               }
 
@@ -599,25 +663,13 @@ jobs:
                   try {
                       val req = Request.Builder()
                           .url(pageUrl)
-                          .header("User-Agent", USER_AGENT)
+                          .header("User-Agent", MOBILE_USER_AGENT)
                           .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                           .header("Accept-Language", languageForRegion(currentRegion))
                           .build()
                       apiClient.newCall(req).execute().use { resp ->
-                          val headerToken = resp.header("x-ms-token")
-                              ?: resp.headers("Set-Cookie")
-                                  .firstOrNull { it.startsWith("msToken=") }
-                                  ?.substringAfter("msToken=")
-                                  ?.substringBefore(";")
                           val html = resp.body?.string() ?: ""
-                          val found = cookieJar.getCookieMap()["msToken"]
-                              ?.takeIf { it.isNotBlank() }
-                              ?: headerToken?.takeIf { it.isNotBlank() }
-                              ?: extractMsTokenFromHtml(html)
-                          if (!found.isNullOrBlank()) {
-                              activeMsToken = found
-                              cookieJar.setCookieValue("msToken", activeMsToken)
-                          }
+                          harvestTokensFromResponse(resp, html)
                       }
                   } catch (_: Exception) {
                   }
@@ -627,7 +679,11 @@ jobs:
               fun createFreshSession(region: String) {
                   val reg = region.ifBlank { "US" }.uppercase()
                   currentRegion = if (reg == "TTP2") "US" else reg
-                  primaryCategory = FEED_CATEGORIES[Random.nextInt(FEED_CATEGORIES.size)]
+                  primaryCategory = if (currentRegion == "US") {
+                      "121"
+                  } else {
+                      FEED_CATEGORIES[Random.nextInt(FEED_CATEGORIES.size)]
+                  }
 
                   val u1 = abs(UUID.randomUUID().mostSignificantBits).toString()
                   val u2 = abs(UUID.randomUUID().leastSignificantBits).toString()
@@ -638,10 +694,12 @@ jobs:
                   cookieJar.seedGuestCookies(webId, csrf, currentRegion)
                   onLog("Сессия [$currentRegion] (${proxyStatusLabel()}) cat=$primaryCategory -> прогрев /explore")
 
+                  var tokenSource = "gen"
+                  var lastCode = 0
                   try {
                       val warmupReq = Request.Builder()
-                          .url("https://www.tiktok.com/explore?lang=${appLangForRegion(currentRegion)}")
-                          .header("User-Agent", USER_AGENT)
+                          .url("https://m.tiktok.com/explore?lang=${appLangForRegion(currentRegion)}")
+                          .header("User-Agent", MOBILE_USER_AGENT)
                           .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
                           .header("Accept-Language", languageForRegion(currentRegion))
                           .header("x-tt-region", currentRegion)
@@ -649,43 +707,33 @@ jobs:
                           .build()
 
                       apiClient.newCall(warmupReq).execute().use { resp ->
-                          val headerToken = resp.header("x-ms-token")
-                              ?: resp.headers("Set-Cookie")
-                                  .firstOrNull { it.startsWith("msToken=") }
-                                  ?.substringAfter("msToken=")
-                                  ?.substringBefore(";")
+                          lastCode = resp.code
                           val htmlBody = resp.body?.string() ?: ""
-
-                          val cookies = cookieJar.getCookieMap()
-                          val foundToken = cookies["msToken"]
-                              ?.takeIf { it.isNotBlank() }
-                              ?: headerToken?.takeIf { it.isNotBlank() }
-                              ?: extractMsTokenFromHtml(htmlBody)
-
-                          if (!foundToken.isNullOrBlank()) {
-                              activeMsToken = foundToken
-                              cookieJar.setCookieValue("msToken", activeMsToken)
-                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=сеть")
-                          } else {
-                              activeMsToken = generateFallbackMsToken("$webId:$currentRegion")
-                              cookieJar.setCookieValue("msToken", activeMsToken)
-                              onLog("Прогрев HTTP ${resp.code} | ttwid=${cookies.containsKey("ttwid")} | msToken=gen")
+                          harvestTokensFromResponse(resp, htmlBody)
+                          if (activeMsToken.isNotBlank() && resp.code in 200..399) {
+                              tokenSource = "сеть"
                           }
                       }
-                  } catch (e: Exception) {
+                  } catch (_: Exception) {
+                  }
+
+                  if (activeMsToken.isBlank()) {
                       activeMsToken = generateFallbackMsToken("$webId:$currentRegion")
                       cookieJar.setCookieValue("msToken", activeMsToken)
-                      onLog("Ошибка прогрева: ${e.javaClass.simpleName} | msToken=gen")
+                      tokenSource = "gen"
                   }
+
+                  val hasTtwid = cookieJar.getCookieMap().containsKey("ttwid")
+                  onLog("Прогрев HTTP $lastCode | ttwid=$hasTtwid | msToken=$tokenSource")
               }
 
-              private fun buildSignedEndpointUrl(
+              private fun buildSignedRequestForEndpoint(
                   endpoint: String,
                   region: String,
                   categoryType: String,
                   count: Int,
                   cursor: Int
-              ): HttpUrl? {
+              ): Request? {
                   val base = endpoint.toHttpUrlOrNull() ?: return null
                   val cookies = cookieJar.getCookieMap()
                   val reg = region.uppercase()
@@ -697,48 +745,87 @@ jobs:
                           gen
                       }
 
-                  val unsignedUrl = base.newBuilder()
+                  val isMobileExplore = endpoint.startsWith("https://m.tiktok.com/api/explore/")
+                  val isRecommend = endpoint.contains("/api/recommend/")
+
+                  val endpointDeviceId = if (isMobileExplore) {
+                      (abs(webId.toLongOrNull() ?: 7300000000000000000L) xor 0x5A5A5A5A5A5AL).toString().padStart(19, '7').take(19)
+                  } else if (isRecommend) {
+                      (abs(webId.toLongOrNull() ?: 7300000000000000000L) xor 0x3C3C3C3C3C3CL).toString().padStart(19, '7').take(19)
+                  } else {
+                      webId
+                  }
+
+                  val builder = base.newBuilder()
                       .addQueryParameter("WebIdLastTime", (System.currentTimeMillis() / 1000L).toString())
                       .addQueryParameter("aid", "1988")
                       .addQueryParameter("app_language", appLangForRegion(reg))
-                      .addQueryParameter("app_name", "tiktok_web")
+                      .addQueryParameter("app_name", if (isMobileExplore) "tiktok_mobile_web" else "tiktok_web")
                       .addQueryParameter("browser_language", languageForRegion(reg).substringBefore(","))
-                      .addQueryParameter("browser_name", "Mozilla")
+                      .addQueryParameter("browser_name", if (isMobileExplore) "Chrome" else "Mozilla")
                       .addQueryParameter("browser_online", "true")
-                      .addQueryParameter("browser_platform", "Win32")
-                      .addQueryParameter("browser_version", BROWSER_VERSION)
+                      .addQueryParameter("browser_platform", if (isMobileExplore) "Linux armv8l" else "Win32")
+                      .addQueryParameter("browser_version", if (isMobileExplore) MOBILE_USER_AGENT.substringAfter("Mozilla/") else BROWSER_VERSION)
                       .addQueryParameter("categoryType", categoryType)
-                      .addQueryParameter("channel", "tiktok_web")
+                      .addQueryParameter("channel", if (isMobileExplore) "m_web" else "tiktok_web")
                       .addQueryParameter("cookie_enabled", "true")
                       .addQueryParameter("count", count.toString())
                       .addQueryParameter("cursor", cursor.toString())
                       .addQueryParameter("data_collection_enabled", "true")
-                      .addQueryParameter("device_id", webId)
-                      .addQueryParameter("device_platform", "web_pc")
+                      .addQueryParameter("device_id", endpointDeviceId)
+                      .addQueryParameter("device_platform", if (isMobileExplore) "web_mobile" else "web_pc")
                       .addQueryParameter("focus_state", "true")
-                      .addQueryParameter("from_page", "explore")
-                      .addQueryParameter("history_len", "2")
+                      .addQueryParameter("from_page", if (isRecommend) "fyp" else "explore")
+                      .addQueryParameter("history_len", if (isRecommend) (3 + Random.nextInt(4)).toString() else "2")
                       .addQueryParameter("is_fullscreen", "false")
                       .addQueryParameter("is_page_visible", "true")
                       .addQueryParameter("language", appLangForRegion(reg))
-                      .addQueryParameter("odinId", webId)
-                      .addQueryParameter("os", "windows")
+                      .addQueryParameter("odinId", endpointDeviceId)
+                      .addQueryParameter("os", if (isMobileExplore) "android" else "windows")
                       .addQueryParameter("priority_region", reg)
                       .addQueryParameter("region", reg)
-                      .addQueryParameter("screen_height", "1080")
-                      .addQueryParameter("screen_width", "1920")
+                      .addQueryParameter("screen_height", if (isMobileExplore) "915" else "1080")
+                      .addQueryParameter("screen_width", if (isMobileExplore) "412" else "1920")
                       .addQueryParameter("tz_name", tzForRegion(reg))
                       .addQueryParameter("webcast_language", appLangForRegion(reg))
                       .addQueryParameter("msToken", msToken)
-                      .build()
 
+                  if (isRecommend) {
+                      builder.addQueryParameter("pull_type", if (cursor == 0) "1" else "2")
+                      builder.addQueryParameter("rec_type", "1")
+                  } else {
+                      builder.addQueryParameter("isNonPersonalized", "false")
+                  }
+
+                  val unsignedUrl = builder.build()
                   val fullStr = unsignedUrl.toString()
-                  val xBogus = generateXBogus(fullStr, USER_AGENT, msToken)
-                  val signature = generateSignature(fullStr, msToken)
+                  val salt = "$endpoint|$reg|$categoryType|$cursor"
+                  val xBogus = generateXBogus(fullStr, if (isMobileExplore) MOBILE_USER_AGENT else USER_AGENT, msToken, salt)
+                  val signature = generateSignature(fullStr, msToken, salt)
 
-                  return unsignedUrl.newBuilder()
+                  val signedUrl = unsignedUrl.newBuilder()
                       .addQueryParameter("X-Bogus", xBogus)
                       .addQueryParameter("_signature", signature)
+                      .build()
+
+                  val ua = if (isMobileExplore) MOBILE_USER_AGENT else USER_AGENT
+                  val referer = when {
+                      isMobileExplore -> "https://m.tiktok.com/explore?lang=${appLangForRegion(reg)}"
+                      isRecommend -> "https://www.tiktok.com/foryou"
+                      else -> "https://www.tiktok.com/explore"
+                  }
+                  val origin = if (isMobileExplore) "https://m.tiktok.com" else "https://www.tiktok.com"
+
+                  return Request.Builder()
+                      .url(signedUrl)
+                      .header("User-Agent", ua)
+                      .header("Accept", "application/json, text/plain, */*")
+                      .header("Accept-Language", languageForRegion(reg))
+                      .header("x-tt-region", reg)
+                      .header("x-tt-locale", languageForRegion(reg).substringBefore(","))
+                      .header("x-ms-token", msToken)
+                      .header("Referer", referer)
+                      .header("Origin", origin)
                       .build()
               }
 
@@ -766,6 +853,7 @@ jobs:
                           .build()
                       apiClient.newCall(req).execute().use { resp ->
                           val html = resp.body?.string() ?: ""
+                          harvestTokensFromResponse(resp, html)
                           val bioMatch = Regex(""""signature"\s*:\s*"([^"\\]*)"""").find(html)
                           val nickMatch = Regex(""""nickname"\s*:\s*"([^"\\]*)"""").find(html)
                           val followerMatch = Regex(""""followerCount"\s*:\s*(\d+)""").find(html)
@@ -829,9 +917,10 @@ jobs:
                       .addQueryParameter("msToken", msToken)
                       .build()
 
+                  val salt = "comments|${item.id}"
                   val signedUrl = url.newBuilder()
-                      .addQueryParameter("X-Bogus", generateXBogus(url.toString(), USER_AGENT, msToken))
-                      .addQueryParameter("_signature", generateSignature(url.toString(), msToken))
+                      .addQueryParameter("X-Bogus", generateXBogus(url.toString(), USER_AGENT, msToken, salt))
+                      .addQueryParameter("_signature", generateSignature(url.toString(), msToken, salt))
                       .build()
 
                   return try {
@@ -843,6 +932,7 @@ jobs:
                           .build()
                       apiClient.newCall(req).execute().use { resp ->
                           val body = resp.body?.string() ?: ""
+                          harvestTokensFromResponse(resp, body)
                           if (!resp.isSuccessful || body.length < 10) {
                               return Pair(emptyList(), "HTTP ${resp.code}")
                           }
@@ -887,6 +977,9 @@ jobs:
                       "JP" -> {
                           if (text.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) score += 5
                       }
+                      "KR" -> {
+                          if (text.any { it.code in 0xAC00..0xD7AF }) score += 5
+                      }
                       "PL" -> {
                           if (text.any { it in "ąćęłńóśźż" }) score += 5
                       }
@@ -913,13 +1006,15 @@ jobs:
                   forceNewSession: Boolean
               ): FeedBatchResult {
                   val targetRegion = regionInput.ifBlank { "US" }.uppercase()
-                  if (forceNewSession || webId.isEmpty() || targetRegion != currentRegion) {
+                  val regionChanged = targetRegion != currentRegion
+                  if (forceNewSession || webId.isEmpty() || regionChanged) {
                       createFreshSession(targetRegion)
                   }
 
+                  val startCursor = if (forceNewSession || regionChanged) 0 else cursor
                   val catClean = categoryInput.uppercase()
                   val chosenCats = if (catClean == "ALL" || catClean.isBlank()) {
-                      val idx1 = abs(cursor / 15) % FEED_CATEGORIES.size
+                      val idx1 = abs(startCursor / 15) % FEED_CATEGORIES.size
                       val idx2 = (idx1 + 3) % FEED_CATEGORIES.size
                       val idx3 = (idx1 + 7) % FEED_CATEGORIES.size
                       listOf(primaryCategory, FEED_CATEGORIES[idx1], FEED_CATEGORIES[idx2], FEED_CATEGORIES[idx3]).distinct()
@@ -928,82 +1023,80 @@ jobs:
                       listOf(catClean, FEED_CATEGORIES[fallbackIdx])
                   }
 
-                  val rawTargets = ArrayList<Triple<String, String, String>>()
-                  for (c in chosenCats) {
-                      rawTargets.add(Triple(GEO_ENDPOINTS[0], targetRegion, c))
-                  }
-                  rawTargets.add(Triple(GEO_ENDPOINTS[1], targetRegion, chosenCats.first()))
-                  rawTargets.add(Triple(GEO_ENDPOINTS[2], targetRegion, chosenCats.first()))
-                  val targets = rawTargets.distinctBy { "${it.first}|${it.second}|${it.third}|$cursor" }
+                  val cursorCandidates = if (startCursor > 0) listOf(startCursor, 0) else listOf(0, 15, 30)
 
                   var lastHttp = 0
                   var lastTt = -1
                   var lastRawLen = 0
                   var lastErr = ""
-                  var nextCursor = cursor
+                  var nextCursor = startCursor
                   var hasMore = false
                   var parsedTotalCandidates = 0
                   val freshItems = ArrayList<VideoItem>()
 
-                  for ((endpoint, reg, cat) in targets) {
-                      val url = buildSignedEndpointUrl(endpoint, reg, cat, count, cursor) ?: continue
-                      val xbShort = (url.queryParameter("X-Bogus") ?: "").take(10)
-                      val epTag = endpoint.removePrefix("https://").substringBefore("/api/")
-                      onLog("Гео-запрос [$epTag] reg=$reg cat=$cat cur=$cursor XB=$xbShort")
+                  outer@ for (curTry in cursorCandidates) {
+                      val rawTargets = ArrayList<Triple<String, String, String>>()
+                      for (c in chosenCats) {
+                          rawTargets.add(Triple(PRIMARY_MOBILE_ENDPOINT, targetRegion, c))
+                      }
+                      for (fbEp in FALLBACK_ENDPOINTS) {
+                          rawTargets.add(Triple(fbEp, targetRegion, chosenCats.first()))
+                      }
+                      val targets = rawTargets.distinctBy { "${it.first}|${it.second}|${it.third}|$curTry" }
 
-                      try {
-                          val req = Request.Builder()
-                              .url(url)
-                              .header("User-Agent", USER_AGENT)
-                              .header("Accept", "application/json, text/plain, */*")
-                              .header("Accept-Language", languageForRegion(reg))
-                              .header("x-tt-region", reg)
-                              .header("Referer", "https://www.tiktok.com/explore")
-                              .header("Origin", "https://www.tiktok.com")
-                              .build()
+                      for ((endpoint, reg, cat) in targets) {
+                          val req = buildSignedRequestForEndpoint(endpoint, reg, cat, count, curTry) ?: continue
+                          val xbShort = (req.url.queryParameter("X-Bogus") ?: "").take(10)
+                          val epTag = endpoint.removePrefix("https://").substringBefore("/api/")
+                          onLog("Запрос [$epTag] reg=$reg cat=$cat cur=$curTry XB=$xbShort")
 
-                          apiClient.newCall(req).execute().use { resp ->
-                              lastHttp = resp.code
-                              val body = resp.body?.string() ?: ""
-                              lastRawLen = body.length
+                          try {
+                              apiClient.newCall(req).execute().use { resp ->
+                                  lastHttp = resp.code
+                                  val body = resp.body?.string() ?: ""
+                                  lastRawLen = body.length
+                                  harvestTokensFromResponse(resp, body)
 
-                              if (body.length > 32) {
-                                  val parsed = parseFeedJson(body, cursor)
-                                  parsedTotalCandidates += parsed.items.size
-                                  lastTt = parsed.ttStatus
-                                  hasMore = parsed.hasMore
-                                  nextCursor = parsed.nextCursor
+                                  if (body.length > 32) {
+                                      val parsed = parseFeedJson(body, curTry)
+                                      parsedTotalCandidates += parsed.items.size
+                                      lastTt = parsed.ttStatus
+                                      hasMore = parsed.hasMore
+                                      nextCursor = parsed.nextCursor
 
-                                  var addedInCombo = 0
-                                  for (item in parsed.items) {
-                                      if (globalSeenIds.add(item.id)) {
-                                          freshItems.add(item)
-                                          addedInCombo++
+                                      var addedInCombo = 0
+                                      for (item in parsed.items) {
+                                          if (globalSeenIds.add(item.id)) {
+                                              freshItems.add(item)
+                                              addedInCombo++
+                                          }
                                       }
+                                      onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, новых=$addedInCombo")
+                                  } else {
+                                      onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, ${lastRawLen}B")
                                   }
-                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, raw=${lastRawLen}B, новых=$addedInCombo")
-                              } else {
-                                  onLog("[$epTag] reg=$reg cat=$cat -> HTTP $lastHttp, ${lastRawLen}B")
                               }
+                          } catch (e: Exception) {
+                              lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""}"
+                              onLog("[$epTag] reg=$reg ошибка: $lastErr")
                           }
-                      } catch (e: Exception) {
-                          lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""}"
-                          onLog("[$epTag] reg=$reg ошибка: $lastErr")
+
+                          if (freshItems.size >= 26) break@outer
                       }
 
-                      if (freshItems.size >= 28) break
+                      if (freshItems.isNotEmpty()) break@outer
                   }
 
                   if (freshItems.isNotEmpty()) {
                       freshItems.sortByDescending { regionAffinityScore(it, targetRegion) }
                   }
 
-                  if (freshItems.isNotEmpty() && nextCursor <= cursor) {
-                      nextCursor = cursor + freshItems.size
+                  if (freshItems.isNotEmpty() && nextCursor <= startCursor) {
+                      nextCursor = startCursor + freshItems.size
                   }
 
                   onLog(
-                      "Итого [$targetRegion / $catClean]: новых_итого=${freshItems.size} (кандидатов=$parsedTotalCandidates, cur=$cursor -> $nextCursor)"
+                      "Итого [$targetRegion / $catClean]: новых_итого=${freshItems.size} (кандидатов=$parsedTotalCandidates, cur=$startCursor -> $nextCursor)"
                   )
 
                   return FeedBatchResult(
@@ -1020,9 +1113,10 @@ jobs:
               private fun prioritizeMediaUrls(rawUrls: List<String>): List<String> {
                   return rawUrls.sortedBy { u ->
                       when {
-                          u.contains("mime_type=video_mp4") -> 0
-                          u.contains("bitrate") -> 1
-                          else -> 2
+                          u.contains("mime_type=video_mp4") && u.contains("bitrate") -> 0
+                          u.contains("mime_type=video_mp4") -> 1
+                          u.contains("bitrate") -> 2
+                          else -> 3
                       }
                   }
               }
@@ -1049,12 +1143,12 @@ jobs:
                       try {
                           val reqBuilder = Request.Builder()
                               .url(candidateUrl)
-                              .header("User-Agent", USER_AGENT)
-                              .header("Referer", "https://www.tiktok.com/")
-                              .header("Origin", "https://www.tiktok.com")
+                              .header("User-Agent", MOBILE_USER_AGENT)
+                              .header("Referer", "https://m.tiktok.com/")
+                              .header("Origin", "https://m.tiktok.com")
                               .header("Accept", "*/*")
 
-                          if (idx < 3) {
+                          if (idx < 2) {
                               reqBuilder.header("Range", "bytes=0-")
                           }
 
@@ -1264,7 +1358,11 @@ jobs:
                   "PL" -> "pl-PL,pl;q=0.9,en;q=0.8"
                   "KZ" -> "ru-KZ,ru;q=0.9,kk;q=0.8,en;q=0.7"
                   "JP" -> "ja-JP,ja;q=0.9,en;q=0.8"
+                  "KR" -> "ko-KR,ko;q=0.9,en;q=0.8"
                   "BR" -> "pt-BR,pt;q=0.9,en;q=0.8"
+                  "FR" -> "fr-FR,fr;q=0.9,en;q=0.8"
+                  "IT" -> "it-IT,it;q=0.9,en;q=0.8"
+                  "ES" -> "es-ES,es;q=0.9,en;q=0.8"
                   else -> "en-US,en;q=0.9,ru;q=0.8"
               }
 
@@ -1274,7 +1372,11 @@ jobs:
                   "PL" -> "pl"
                   "KZ" -> "ru"
                   "JP" -> "ja"
+                  "KR" -> "ko"
                   "BR" -> "pt"
+                  "FR" -> "fr"
+                  "IT" -> "it"
+                  "ES" -> "es"
                   else -> "en"
               }
 
@@ -1285,7 +1387,11 @@ jobs:
                   "PL" -> "Europe/Warsaw"
                   "KZ" -> "Asia/Almaty"
                   "JP" -> "Asia/Tokyo"
+                  "KR" -> "Asia/Seoul"
                   "BR" -> "America/Sao_Paulo"
+                  "FR" -> "Europe/Paris"
+                  "IT" -> "Europe/Rome"
+                  "ES" -> "Europe/Madrid"
                   else -> "America/New_York"
               }
           }
@@ -1347,10 +1453,11 @@ jobs:
               companion object {
                   private const val TARGET_BATCH_SIZE = 10
                   private const val PREPARE_TIMEOUT_MS = 10000L
-                  private const val HOLD_TRIGGER_MS = 320L
+                  private const val HOLD_TRIGGER_MS = 240L
               }
 
-              private val regions = listOf("US", "UA", "GB", "DE", "PL", "KZ", "JP", "BR")
+              private val regions = ArrayList(TikTokGuestEngine.DEFAULT_REGIONS)
+              private lateinit var regionAdapter: ArrayAdapter<String>
               private val categories = TikTokGuestEngine.ALL_CATEGORIES
               private val ioPool = Executors.newCachedThreadPool()
               private val dlPool = Executors.newFixedThreadPool(8)
@@ -1385,6 +1492,7 @@ jobs:
               private lateinit var proxyBox: LinearLayout
               private lateinit var proxyAutoBtn: Button
               private lateinit var proxyDirectBtn: Button
+              private lateinit var proxyRegionsBtn: Button
               private lateinit var proxyHostInput: EditText
               private lateinit var proxyPortInput: EditText
               private lateinit var proxyTypeSpinner: Spinner
@@ -1438,13 +1546,13 @@ jobs:
                       if (!isRewindingHolding) return
                       runCatching {
                           exoPlayer.pause()
-                          exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                          val cur = exoPlayer.currentPosition
-                          val nextPos = (cur - 650L).coerceAtLeast(0L)
+                          exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                          val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+                          val nextPos = (cur - 350L).coerceAtLeast(0L)
                           exoPlayer.seekTo(nextPos)
                           syncPauseTimeline()
                           showHud("◀ РЕВЕРС ${formatTime(nextPos)}", 0L)
-                          if (nextPos <= 150L) {
+                          if (nextPos <= 120L) {
                               val prevIdx = if (currentIndex > 0) currentIndex - 1 else items.lastIndex
                               if (prevIdx in items.indices && prevIdx != currentIndex) {
                                   isRewindingHolding = false
@@ -1454,7 +1562,7 @@ jobs:
                               }
                           }
                       }
-                      mainHandler.postDelayed(this, 110L)
+                      mainHandler.postDelayed(this, 75L)
                   }
               }
 
@@ -1623,19 +1731,19 @@ jobs:
                   runCatching {
                       exoPlayer.pause()
                       exoPlayer.playbackParameters = PlaybackParameters.DEFAULT
-                      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                      val startPos = (exoPlayer.currentPosition - 650L).coerceAtLeast(0L)
+                      exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                      val startPos = (exoPlayer.currentPosition - 350L).coerceAtLeast(0L)
                       exoPlayer.seekTo(startPos)
                       syncPauseTimeline()
                   }
                   showHud("◀ РЕВЕРС", 0L)
                   mainHandler.removeCallbacks(rewindRunnable)
-                  mainHandler.postDelayed(rewindRunnable, 110L)
+                  mainHandler.postDelayed(rewindRunnable, 75L)
               }
 
               private fun seekBySeconds(deltaSec: Int) {
                   runCatching {
-                      exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                      exoPlayer.setSeekParameters(SeekParameters.EXACT)
                       val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
                       val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
                       val target = if (dur > 0L) {
@@ -1710,12 +1818,13 @@ jobs:
                           }
                       }
                       "PROXY" -> {
-                          drawerTitle.text = "Гео / Авто-прокси"
+                          drawerTitle.text = "Гео / Регионы"
                           proxyBox.visibility = View.VISIBLE
                           drawerBody.text = buildString {
                               append("Маршрут: ${engine.proxyStatusLabel()}\n")
-                              append("Регион: ${selectedRegion()} • Кат: ${selectedCategory()}\n\n")
-                              append("Нажми «Авто-прокси по гео» для поиска рабочего прокси под регион или проверь выдачу по гео-параметрам.")
+                              append("Регион: ${selectedRegion()} • Кат: ${selectedCategory()}\n")
+                              append("Доступно регионов: ${regions.size}\n\n")
+                              append("Эталонный запрос идёт через m.tiktok.com с авто-ранжированием по региону. Без смены IP часть пула может оставаться локальной, но запросы и сортировка идут под выбранное гео.")
                           }
                       }
                       "LOGS" -> {
@@ -1887,12 +1996,14 @@ jobs:
                       setTextColor(Color.WHITE)
                   }
 
+                  regionAdapter = ArrayAdapter(
+                      this@MainActivity,
+                      android.R.layout.simple_spinner_dropdown_item,
+                      regions
+                  )
+
                   regionSpinner = Spinner(this).apply {
-                      adapter = ArrayAdapter(
-                          this@MainActivity,
-                          android.R.layout.simple_spinner_dropdown_item,
-                          regions
-                      )
+                      adapter = regionAdapter
                       background = cardBg("#161b26", 12, "#2a3447")
                       val lp = LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2144,7 +2255,7 @@ jobs:
                       setPadding(dp(13), dp(13), dp(13), dp(13))
                       val lp = FrameLayout.LayoutParams(
                           dp(286),
-                          dp(460),
+                          dp(470),
                           Gravity.END or Gravity.CENTER_VERTICAL
                       )
                       lp.rightMargin = dp(8)
@@ -2241,7 +2352,7 @@ jobs:
                                       drawerBody.text = "Подключён прокси [$reg]:\n${found.type} ${found.host}:${found.port}\n\nПерезапускаю ленту..."
                                       loadBatchAsync(reset = true, forceNewSession = true)
                                   } else {
-                                      drawerBody.text = "Не удалось найти живой прокси для [$reg]. Попробуй другой регион или задай прокси вручную."
+                                      drawerBody.text = "Живой прокси для [$reg] не найден. Оставляю ${engine.proxyStatusLabel()}."
                                   }
                               }
                           }
@@ -2269,6 +2380,38 @@ jobs:
                           engine.configureProxy("", 0, "HTTP")
                           drawerBody.text = "Режим: DIRECT IP\n\nПерезапускаю ленту..."
                           loadBatchAsync(reset = true, forceNewSession = true)
+                      }
+                  }
+
+                  proxyRegionsBtn = Button(this).apply {
+                      text = "Обновить список регионов с API"
+                      textSize = 11f
+                      setTypeface(typeface, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#25f4ee"))
+                      background = cardBg("#182234", 8, "#2b3b55")
+                      minHeight = 0
+                      minimumHeight = 0
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                      val lp = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      lp.topMargin = dp(6)
+                      layoutParams = lp
+                      setOnClickListener {
+                          val prevReg = selectedRegion()
+                          drawerBody.text = "Запрашиваю доступные регионы..."
+                          ioPool.execute {
+                              val list = engine.fetchAvailableRegions()
+                              runOnUiThread {
+                                  regions.clear()
+                                  regions.addAll(list)
+                                  regionAdapter.notifyDataSetChanged()
+                                  val idx = regions.indexOf(prevReg).takeIf { it >= 0 } ?: 0
+                                  regionSpinner.setSelection(idx)
+                                  drawerBody.text = "Регионы обновлены (${regions.size}):\n${regions.joinToString(", ")}"
+                              }
+                          }
                       }
                   }
 
@@ -2352,6 +2495,7 @@ jobs:
                   proxyRow2.addView(proxyPortInput)
                   proxyRow2.addView(proxyTypeSpinner)
                   proxyBox.addView(proxyQuickRow)
+                  proxyBox.addView(proxyRegionsBtn)
                   proxyBox.addView(proxyHostInput)
                   proxyBox.addView(proxyRow2)
                   proxyBox.addView(proxyApplyBtn)
@@ -2450,9 +2594,12 @@ jobs:
                               true
                           }
                           MotionEvent.ACTION_MOVE -> {
+                              if (isHoldTriggered || isRewindingHolding || isFastForwardHolding) {
+                                  return@setOnTouchListener true
+                              }
                               val dx = abs(event.x - downX)
                               val dy = abs(event.y - downY)
-                              if (!isHoldTriggered && (dx > touchSlop || dy > touchSlop)) {
+                              if (dx > dp(28) || dy > dp(28)) {
                                   cancelHoldCheck()
                               }
                               true
